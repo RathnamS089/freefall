@@ -27,6 +27,27 @@ pub struct Config {
     /// Watch: seconds between screen checks through Freefall (0 turns them off).
     #[serde(default = "default_screen_secs")]
     pub watch_screen_secs: u64,
+    /// Watch pauses when an agent's log has not moved for this many minutes.
+    #[serde(default = "default_idle_mins")]
+    pub watch_idle_mins: u64,
+    /// Agents talk to each other on their own (reviews, help, reconciling).
+    #[serde(default = "default_true")]
+    pub auto_talk: bool,
+    /// At most this many automatic exchanges an hour.
+    #[serde(default = "default_per_hour")]
+    pub auto_per_hour: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_per_hour() -> u32 {
+    10
+}
+
+fn default_idle_mins() -> u64 {
+    3
 }
 
 fn default_screen_secs() -> u64 {
@@ -75,6 +96,8 @@ pub struct Job {
     pub deep: bool,
     pub attachments: Vec<String>,
     pub runs: Vec<Run>,
+    /// Once every agent is done: what two or more agreed on and what was applied (consensus.rs).
+    pub consensus: Option<String>,
 }
 
 /// What the composer's scope and Deep add to an agent's prompt and run.
@@ -154,7 +177,7 @@ fn load_config() -> Config {
     let mut c: Config = std::fs::read_to_string(config_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| Config { watch_screen_secs: default_screen_secs(), ..Default::default() });
+        .unwrap_or_else(|| Config { watch_screen_secs: default_screen_secs(), watch_idle_mins: default_idle_mins(), auto_talk: true, auto_per_hour: default_per_hour(), ..Default::default() });
     if c.gemini_models.is_empty() {
         c.gemini_models = agents::DEFAULT_GEMINI_MODELS.iter().map(|s| s.to_string()).collect();
     }
@@ -277,6 +300,7 @@ pub fn submit(req: Request) -> Value {
             .iter()
             .map(|a| Run { agent: a.clone(), label: label(a).into(), state: "queued".into(), ..Default::default() })
             .collect(),
+        consensus: None,
     };
     if fix {
         trace::begin(&id, job.created);
@@ -301,6 +325,13 @@ pub fn submit(req: Request) -> Value {
                     Ok(()) => detail,
                 };
                 trace::close(&id, &span, if failed { "error" } else { "ok" }, Some(detail));
+                if let Err(err) = &res {
+                    with_run(&id, &agent, |r| {
+                        r.state = "failed".into();
+                        r.error = Some(err.clone());
+                    });
+                }
+                after_fix(&id, &agent, &repo);
                 res
             } else {
                 talk_run(&id, &agent, &repo, &text, image.as_deref(), &gm, &ctx)
@@ -314,6 +345,36 @@ pub fn submit(req: Request) -> Value {
         });
     }
     json!({ "ok": true, "id": id })
+}
+
+/// An agent finished its fix: write its points into the repo for the IDE, and once every
+/// agent is done, apply what two or more of them agree on (consensus.rs).
+fn after_fix(id: &str, agent: &str, repo: &Path) {
+    let Some((job, run)) = find_run(id, agent) else { return };
+    let reviews: Vec<(String, String, String)> = run.reviews.iter().map(|r| (r.by.clone(), r.verdict.clone(), r.notes.clone())).collect();
+    let md = crate::consensus::points_md(agent, &job.text, &run.state, &run.files, &run.stat, &run.reply, &reviews);
+    crate::consensus::write_points(repo, id, agent, &md);
+    // Settle once: the last agent to finish claims it.
+    let todo = {
+        let mut e = engine().lock().unwrap();
+        let Some(j) = e.jobs.iter_mut().find(|j| j.id == id) else { return };
+        let done = j.runs.iter().all(|r| matches!(r.state.as_str(), "ready" | "nochange" | "failed" | "accepted" | "discarded"));
+        if !done || j.consensus.is_some() {
+            return;
+        }
+        j.consensus = Some("Comparing the agents' changes…".into());
+        j.runs
+            .iter()
+            .filter(|r| r.state == "ready")
+            .filter_map(|r| r.worktree.clone().map(|wt| (r.agent.clone(), wt, r.base_commit.clone())))
+            .collect::<Vec<_>>()
+    };
+    let summary = crate::consensus::settle(repo, &todo);
+    let mut e = engine().lock().unwrap();
+    if let Some(j) = e.jobs.iter_mut().find(|j| j.id == id) {
+        j.consensus = Some(summary);
+    }
+    bump(&mut e);
 }
 
 fn screenshot_line(image: Option<&Path>) -> String {
@@ -589,6 +650,21 @@ pub fn snapshot() -> Value {
         "freefall": freefall::freefall_bin().is_some(),
         "jobs": e.jobs,
     })
+}
+
+pub fn auto_talk() -> (bool, u32) {
+    let e = engine().lock().unwrap();
+    (e.config.auto_talk, e.config.auto_per_hour.max(1))
+}
+
+pub fn set_auto_talk(on: bool) {
+    let mut e = engine().lock().unwrap();
+    e.config.auto_talk = on;
+    save_config(&e.config);
+}
+
+pub fn watch_idle_mins() -> u64 {
+    engine().lock().unwrap().config.watch_idle_mins
 }
 
 pub fn watch_screen_secs() -> u64 {

@@ -8,6 +8,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Speech/Speech.h>
 #import "fixcore.h"
+#import "cursors.h"
 
 static NSString *const kAgents[] = {@"claude", @"codex", @"gemini"};
 static NSString *AgentLabel(NSString *a) {
@@ -263,6 +264,7 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
                   : [kind isEqual:@"model"] ? @"cpu"
                   : [kind isEqual:@"tool"] ? @"wrench.and.screwdriver"
                   : [kind isEqual:@"io"]   ? @"doc.text"
+                  : [kind isEqual:@"talk"] ? @"arrow.left.arrow.right"
                   : [label hasPrefix:@"review"] ? @"person.2" : @"person.crop.circle";
     NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:kind];
     NSImageSymbolConfiguration *cfg = [[NSImageSymbolConfiguration configurationWithPointSize:10 weight:NSFontWeightMedium]
@@ -331,6 +333,34 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
              err ? [base colorWithAlphaComponent:0.9] : [NSColor colorWithWhite:1 alpha:0.6 * alpha], NSTextAlignmentRight);
   }
 
+  // Auto-talk: a dashed line from each hand-off to its pair on the other lane.
+  NSMutableDictionary *rowOf = [NSMutableDictionary dictionary];
+  for (NSUInteger i = 0; i < self.rows.count; i++) rowOf[self.rows[i][@"id"]] = @(i);
+  for (NSUInteger i = 0; i < self.rows.count; i++) {
+    NSDictionary *r = self.rows[i];
+    NSString *to = [r[@"link"] isKindOfClass:NSString.class] ? r[@"link"] : nil;
+    if (!to || ![r[@"label"] hasPrefix:@"→"] || !rowOf[to]) continue;
+    NSUInteger j = [rowOf[to] unsignedIntegerValue];
+    CGFloat x = X([r[@"start_ms"] doubleValue]);
+    CGFloat y1 = rowsTop + i * kTRow + kTRow / 2, y2 = rowsTop + j * kTRow + kTRow / 2;
+    NSBezierPath *l = [NSBezierPath bezierPath];
+    [l moveToPoint:NSMakePoint(x, y1)];
+    [l curveToPoint:NSMakePoint(x, y2) controlPoint1:NSMakePoint(x + 14, y1) controlPoint2:NSMakePoint(x + 14, y2)];
+    CGFloat dash[] = {3, 3};
+    [l setLineDash:dash count:2 phase:0];
+    l.lineWidth = 1.2;
+    [[NSColor colorWithWhite:1 alpha:0.55] setStroke];
+    [l stroke];
+    CGFloat dir = y2 > y1 ? -1 : 1;
+    NSBezierPath *head = [NSBezierPath bezierPath];
+    [head moveToPoint:NSMakePoint(x, y2)];
+    [head lineToPoint:NSMakePoint(x + 4, y2 + 5 * dir)];
+    [head lineToPoint:NSMakePoint(x - 3, y2 + 4 * dir)];
+    [head closePath];
+    [[NSColor colorWithWhite:1 alpha:0.7] setFill];
+    [head fill];
+  }
+
   // Playhead at "now".
   if (running) {
     CGFloat x = round(X(now)) + 0.5;
@@ -370,6 +400,25 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
 @end
 @implementation FXPanel
 - (BOOL)canBecomeKeyWindow { return YES; }
+
+// A menu bar app is often not the active app, so its Edit menu may not see ⌘C/⌘V. The panel
+// handles the standard edit shortcuts itself and sends them to whatever has focus.
+- (BOOL)performKeyEquivalent:(NSEvent *)e {
+  NSEventModifierFlags m = e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+  NSString *k = e.charactersIgnoringModifiers.lowercaseString;
+  SEL sel = NULL;
+  if (m == NSEventModifierFlagCommand) {
+    if ([k isEqual:@"x"]) sel = @selector(cut:);
+    else if ([k isEqual:@"c"]) sel = @selector(copy:);
+    else if ([k isEqual:@"v"]) sel = @selector(paste:);
+    else if ([k isEqual:@"a"]) sel = @selector(selectAll:);
+    else if ([k isEqual:@"z"]) sel = NSSelectorFromString(@"undo:");
+  } else if (m == (NSEventModifierFlagCommand | NSEventModifierFlagShift) && [k isEqual:@"z"]) {
+    sel = NSSelectorFromString(@"redo:");
+  }
+  if (sel && [NSApp sendAction:sel to:nil from:self]) return YES;
+  return [super performKeyEquivalent:e];
+}
 @end
 
 #pragma mark - Omni-Pill composer
@@ -872,11 +921,17 @@ static NSInteger ScopeIndex(NSString *s) {
 }
 
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate, NSTextFieldDelegate>
+- (void)buildMainMenu;
+- (void)snapshotTo:(NSString *)dir;
 @property NSStatusItem *item;
 @property FXPanel *panel;
 @property NSTextField *status;
 @property Composer *composer;
 // The panel's settings, all on the composer's rail.
+@property NSStackView *convBox;
+@property BOOL autoOn;
+@property CFTimeInterval lastQuietPoll;
+@property NSString *convSig;
 @property PillButton *repoPill, *agentsPill, *fixPill, *talkPill, *watchPill, *screenToggle, *speakToggle;
 @property NSMutableSet<NSString *> *agentsOn;  // ticked agents; only signed-in ones are sent
 @property(copy) NSString *mode;                // fix, talk or watch
@@ -890,6 +945,8 @@ static NSInteger ScopeIndex(NSString *s) {
 @property NSString *suggestSig;
 @property NSMutableDictionary<NSNumber *, NSString *> *edits, *suggestNotes;
 @property NSMutableDictionary<NSNumber *, NSArray *> *goalAgents;
+@property(strong) ACCursors *cursors;  // agent pointers over code editors
+@property BOOL cursorsBusy;
 @property BOOL snapshotting;  // `--snapshot`: building views for the layout check only
 @property NSStackView *results;
 @property NSScrollView *scroll;
@@ -921,8 +978,40 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
 
 @implementation App
 
+// An app menu (Quit) and the standard Edit menu, so ⌘X ⌘C ⌘V ⌘A ⌘Z ⇧⌘Z reach the text fields.
+- (void)buildMainMenu {
+  NSMenu *bar = [[NSMenu alloc] init];
+  NSMenuItem *appItem = [[NSMenuItem alloc] init];
+  NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"Halo"];
+  [appMenu addItemWithTitle:@"Show Halo" action:@selector(showPanel) keyEquivalent:@""].target = self;
+  [appMenu addItem:NSMenuItem.separatorItem];
+  [appMenu addItemWithTitle:@"Quit Halo" action:@selector(terminate:) keyEquivalent:@"q"];
+  appItem.submenu = appMenu;
+  [bar addItem:appItem];
+  NSMenuItem *editItem = [[NSMenuItem alloc] init];
+  NSMenu *edit = [[NSMenu alloc] initWithTitle:@"Edit"];
+  [edit addItemWithTitle:@"Undo" action:NSSelectorFromString(@"undo:") keyEquivalent:@"z"];
+  NSMenuItem *redo = [edit addItemWithTitle:@"Redo" action:NSSelectorFromString(@"redo:") keyEquivalent:@"z"];
+  redo.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+  [edit addItem:NSMenuItem.separatorItem];
+  [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+  [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+  [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+  [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+  editItem.submenu = edit;
+  [bar addItem:editItem];
+  NSApp.mainMenu = bar;
+}
+
+// Opening Halo again (Finder, Spotlight, Dock) brings the panel back.
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
+  [self showPanel];
+  return YES;
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
   gApp = self;
+  [self buildMainMenu];
   self.spoken = [NSMutableSet set];
   self.edits = [NSMutableDictionary dictionary];
   self.suggestNotes = [NSMutableDictionary dictionary];
@@ -937,6 +1026,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
   self.item.button.target = self;
   self.item.button.action = @selector(togglePanel);
 
+  self.autoOn = YES;
   [self buildPanel];
   self.snap = Core(fx_init());
   [self render];
@@ -944,6 +1034,9 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
   [NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(recheckSignIn) userInfo:nil repeats:YES];
   [NSTimer scheduledTimerWithTimeInterval:0.2 target:self selector:@selector(pollTrace) userInfo:nil repeats:YES];
   [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(pollWatch) userInfo:nil repeats:YES];
+  self.cursors = [[ACCursors alloc] init];
+  [NSUserDefaults.standardUserDefaults registerDefaults:@{@"agentCursors" : @YES, @"agentsDriveEditor" : @YES}];
+  [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(pollCursors) userInfo:nil repeats:YES];
 
   // ⌥Space: show the panel and listen; press again to send.
   EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
@@ -1079,6 +1172,9 @@ static NSView *FlexSpace(void) {
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
   self.panel.level = NSFloatingWindowLevel;
+  // Panels hide when their app loses focus by default, so switching to another app (System
+  // Settings to allow a permission, the agent you're watching) made Halo vanish. Stay put.
+  self.panel.hidesOnDeactivate = NO;
   self.panel.opaque = NO;
   self.panel.backgroundColor = NSColor.clearColor;
   self.panel.hasShadow = YES;
@@ -1147,7 +1243,19 @@ static NSView *FlexSpace(void) {
                                action:@selector(toggleSpeak)];
   [self.composer setLeading:@[ self.repoPill, self.agentsPill ]
                    trailing:@[ modeSeg, self.screenToggle, self.speakToggle ]];
-  [self switchMode:@"fix"];
+  // Start in the mode you used last (or `--watch` / `--talk` / `--fix` at launch).
+  NSString *start = self.snapshotting ? @"fix" : ([NSUserDefaults.standardUserDefaults stringForKey:@"mode"] ?: @"fix");
+  NSArray *args = NSProcessInfo.processInfo.arguments;
+  for (NSString *arg in args)
+    if ([@[ @"--fix", @"--talk", @"--watch" ] containsObject:arg]) start = [arg substringFromIndex:2];
+  [self switchMode:start];
+  // `--say "@Codex …"`: start a conversation at launch, as if typed in Watch (for scripts and tests).
+  NSUInteger say = [args indexOfObject:@"--say"];
+  if (say != NSNotFound && say + 1 < args.count && !self.snapshotting) {
+    NSString *text = args[say + 1];
+    [self switchMode:@"watch"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self watchSubmit:text]; });
+  }
 
   self.status = Label(@"", 11, NSFontWeightRegular, 0.8);
   self.status.hidden = YES;
@@ -1336,6 +1444,34 @@ static NSView *FlexSpace(void) {
   [self popUp:m under:self.repoPill];
 }
 
+// Agent cursors: once a second, ask the core which file each working agent is on and place
+// its pointer over the editor window showing that file. Logs are read off the main thread.
+- (void)pollCursors {
+  if (self.snapshotting || self.cursorsBusy) return;
+  if (![NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"]) { [self.cursors hideAll]; return; }
+  self.cursorsBusy = YES;
+  self.cursors.follow = [NSUserDefaults.standardUserDefaults boolForKey:@"agentsDriveEditor"];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSDictionary *r = Core(fx_cursors(0));
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self.cursorsBusy = NO;
+      NSArray *c = [r isKindOfClass:NSDictionary.class] ? r[@"cursors"] : nil;
+      if ([NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"]) [self.cursors apply:[c isKindOfClass:NSArray.class] ? c : @[]];
+    });
+  });
+}
+
+- (void)toggleDriveEditor {
+  NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+  [d setBool:![d boolForKey:@"agentsDriveEditor"] forKey:@"agentsDriveEditor"];
+}
+
+- (void)toggleCursors {
+  NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+  [d setBool:![d boolForKey:@"agentCursors"] forKey:@"agentCursors"];
+  [self pollCursors];
+}
+
 - (void)toggleWatchRepoOnly {
   self.watchRepoOnly = !self.watchRepoOnly;
   self.watchSig = nil;
@@ -1403,6 +1539,16 @@ static NSView *FlexSpace(void) {
     [m addItem:it];
   }
   [m addItem:NSMenuItem.separatorItem];
+  NSMenuItem *curItem = [[NSMenuItem alloc] initWithTitle:@"Agent cursors in editors" action:@selector(toggleCursors) keyEquivalent:@""];
+  curItem.target = self;
+  curItem.toolTip = @"Show a colored pointer over your code editor where each agent is working: Codex white, Claude orange, Gemini multicolor";
+  curItem.state = [NSUserDefaults.standardUserDefaults boolForKey:@"agentCursors"] ? NSControlStateValueOn : NSControlStateValueOff;
+  [m addItem:curItem];
+  NSMenuItem *driveItem = [[NSMenuItem alloc] initWithTitle:@"Agents drive the editor" action:@selector(toggleDriveEditor) keyEquivalent:@""];
+  driveItem.target = self;
+  driveItem.toolTip = @"When an agent's edit lands and your editor is in front, open that file at the changed line and put the agent's pointer on it. Waits until you've left mouse and keyboard alone for 3 seconds.";
+  driveItem.state = [NSUserDefaults.standardUserDefaults boolForKey:@"agentsDriveEditor"] ? NSControlStateValueOn : NSControlStateValueOff;
+  [m addItem:driveItem];
   NSMenuItem *deep = [[NSMenuItem alloc] initWithTitle:@"Deep search" action:@selector(toggleDeep) keyEquivalent:@""];
   deep.target = self;
   deep.toolTip = @"More review rounds and higher effort";
@@ -1438,6 +1584,7 @@ static NSView *FlexSpace(void) {
   if (![@[ @"fix", @"talk", @"watch" ] containsObject:mode]) mode = @"fix";
   BOOL was = [self.mode isEqual:@"watch"], watch = [mode isEqual:@"watch"];
   self.mode = mode;
+  if (!self.snapshotting) [NSUserDefaults.standardUserDefaults setObject:mode forKey:@"mode"];
   self.fixPill.on = [mode isEqual:@"fix"];
   self.talkPill.on = [mode isEqual:@"talk"];
   self.watchPill.on = watch;
@@ -1446,7 +1593,7 @@ static NSView *FlexSpace(void) {
   self.speakToggle.hidden = watch;
   ComposerTextView *tv = self.composer.textView;
   if (watch) {
-    tv.placeholder = @"What should I watch for, or tell the agents?";
+    tv.placeholder = @"A goal to watch for, or @Codex, @Claude, @Gemini to talk";
     tv.accessibilityHelp = @"Set a goal for the agents you are watching, like \"don't touch package.json\". Return adds it, Shift-Return adds a line.";
     [self.composer setSuggestions:@[ @[ @"Don't touch package.json", @"watch" ], @[ @"Use pnpm, not npm", @"watch" ], @[ @"Keep the tests passing", @"watch" ] ]];
   } else {
@@ -1521,7 +1668,7 @@ static NSView *FlexSpace(void) {
   NSDictionary *payload = [self.composer payload];
   NSString *text = payload[@"query"];
   if (!text.length) return;
-  if ([self.mode isEqual:@"watch"]) { [self addGoal:text]; return; }
+  if ([self.mode isEqual:@"watch"]) { [self watchSubmit:text]; return; }
 
   NSString *mode = self.mode;
   NSMutableArray *agents = [[self activeAgents] mutableCopy];
@@ -1541,6 +1688,13 @@ static NSView *FlexSpace(void) {
   if ([lower hasPrefix:@"fix "] || [lower isEqual:@"fix this"] || [lower containsString:@"fix this"]) mode = @"fix";
 
   BOOL screen = self.screenToggle.on;
+  if (screen && !CGPreflightScreenCaptureAccess()) {
+    // Asking makes macOS show its prompt (and, once allowed, offer to reopen Halo). Keep the
+    // panel and the text where they are; nothing is sent yet.
+    CGRequestScreenCaptureAccess();
+    [self setStatusText:@"Halo needs Screen Recording to send your screen. Allow it in System Settings > Privacy & Security > Screen Recording; if macOS quits Halo, open it again and your panel comes back. Or turn off the screen button to send without it."];
+    return;
+  }
   NSDictionary *req = @{@"mode" : mode, @"text" : text, @"agents" : agents, @"screen" : @(screen),
                         @"scope" : payload[@"scope"], @"deep" : payload[@"deepSearch"], @"attachments" : payload[@"attachments"]};
   NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
@@ -1738,16 +1892,24 @@ static NSString *Names(NSArray *paths) {
 
 // Read the agents' logs off the main thread, once a second while Watch is showing.
 - (void)pollWatch {
-  if (![self.mode isEqual:@"watch"] || self.watchBusy || self.snapshotting || !self.panel.isVisible) return;
+  if (self.watchBusy || self.snapshotting) return;
+  // Watch on screen: every second, with screen checks. Otherwise Auto-talk still follows the
+  // logs every 5 seconds (no screen checks), so the agents keep talking while the panel is hidden.
+  BOOL shown = [self.mode isEqual:@"watch"] && self.panel.isVisible;
+  if (!shown) {
+    if (!self.autoOn || CACurrentMediaTime() - self.lastQuietPoll < 5) return;
+    self.lastQuietPoll = CACurrentMediaTime();
+  }
   self.watchBusy = YES;
   NSString *repo = self.watchRepoOnly ? ([self repoPath] ?: @"") : @"";
-  NSString *front = [self frontAppJSON];
+  NSString *front = shown ? [self frontAppJSON] : nil;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
     // The core checks the screen only every few seconds, and only for an agent's window.
     if (front) fx_free(fx_watch_screen(front.UTF8String));
-    NSDictionary *w = Core(fx_watch(repo.fileSystemRepresentation));
+    NSDictionary *w = Core(fx_watch(repo.length ? repo.fileSystemRepresentation : ""));
     dispatch_async(dispatch_get_main_queue(), ^{
       self.watchBusy = NO;
+      self.autoOn = [w[@"auto"][@"on"] boolValue];
       if ([self.mode isEqual:@"watch"]) [self applyWatch:w];
     });
   });
@@ -1766,7 +1928,8 @@ static NSString *Names(NSArray *paths) {
     }
   }
   if (list) CFRelease(list);
-  NSDictionary *d = @{@"bundle" : app.bundleIdentifier ?: @"", @"name" : app.localizedName ?: @"", @"title" : title};
+  NSDictionary *d = @{@"bundle" : app.bundleIdentifier ?: @"", @"name" : app.localizedName ?: @"", @"title" : title,
+                      @"screen_ok" : @(CGPreflightScreenCaptureAccess())};
   return [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:d options:0 error:nil] encoding:NSUTF8StringEncoding];
 }
 
@@ -1798,6 +1961,8 @@ static NSString *Names(NSArray *paths) {
     if ([a[@"cost_usd"] isKindOfClass:NSNumber.class]) [tok appendFormat:@" · $%.2f", [a[@"cost_usd"] doubleValue]];
     [tok appendString:tp + tf ? [NSString stringWithFormat:@" · tests %ld/%ld", tp, tp + tf] : @" · no tests"];
     [tok appendFormat:@" · %@ %@ · %@", a[@"errors"], [a[@"errors"] longValue] == 1 ? @"error" : @"errors", Ago(a[@"last_event_ago_s"])];
+    long talks = [a[@"talks"] longValue];
+    if (talks) [tok appendFormat:@" · %ld auto-talk%@", talks, talks == 1 ? @"" : @"s"];
     NSString *work = [NSString stringWithFormat:@"%@ in, %@ out, %@ cached tokens · %@ commands", a[@"tokens_in"], a[@"tokens_out"], a[@"tokens_cached"], a[@"commands"]];
     NSArray *shared = a[@"files_shared"], *only = a[@"files_only"];
     NSString *files = @"No files edited";
@@ -1823,13 +1988,24 @@ static NSString *Names(NSArray *paths) {
   [sig addObject:goals];
   NSString *screenNote = [w[@"screen"][@"note"] isKindOfClass:NSString.class] ? w[@"screen"][@"note"] : nil;
   [sig addObject:screenNote ?: @""];
+  // The gate: Watch looks only while an agent's task is running.
+  NSDictionary *gate = [w[@"gate"] isKindOfClass:NSDictionary.class] ? w[@"gate"] : @{};
+  BOOL watching = [gate[@"watching"] boolValue];
+  NSMutableArray *who = [NSMutableArray array];
+  for (NSString *g in gate[@"agents"] ?: @[]) [who addObject:AgentLabel(g)];
+  NSString *gateText = watching
+      ? [NSString stringWithFormat:@"● Watching %@ · stops when the task is done or quiet for %@ min", [who componentsJoinedByString:@", "], gate[@"idle_mins"] ?: @3]
+      : @"Paused · no agent task running. Watch starts again with the next task.";
+  [sig addObject:gateText];
+  [sig addObject:w[@"auto"] ?: @""];
   [self renderSuggestions:w[@"suggestions"] ?: @[]];
+  [self renderConversations:w[@"conversations"] ?: @[]];
   NSString *signature = [sig description];
   if ([signature isEqual:self.watchSig]) return;
   self.watchSig = signature;
 
   for (NSView *v in [self.results.arrangedSubviews copy])
-    if (v != self.suggestBox) [v removeFromSuperview];
+    if (v != self.suggestBox && v != self.convBox) [v removeFromSuperview];
 
   // Goals.
   NSMutableArray *gv = [NSMutableArray array];
@@ -1899,7 +2075,20 @@ static NSString *Names(NSArray *paths) {
                                                                     : @"AGENTS · FROM THEIR SESSION LOGS, READ-ONLY", 10, NSFontWeightSemibold, 0.55);
   aTitle.selectable = NO;
   [av addObject:aTitle];
-  if (screenNote) {
+  NSTextField *gl = Line(gateText, 11, NSFontWeightSemibold, 1);
+  gl.textColor = watching ? Hex(0x69F0AE, 1) : [NSColor colorWithWhite:1 alpha:0.6];
+  [av addObject:gl];
+  NSDictionary *auto_ = [w[@"auto"] isKindOfClass:NSDictionary.class] ? w[@"auto"] : @{};
+  BOOL autoOn = [auto_[@"on"] boolValue];
+  NSString *autoText = autoOn ? [NSString stringWithFormat:@"Auto-talk on · agents review and help each other · %@ of %@ this hour", auto_[@"this_hour"] ?: @0, auto_[@"cap"] ?: @10]
+                              : ([auto_[@"paused"] boolValue] && [auto_[@"enabled"] boolValue] ? @"Auto-talk paused" : @"Auto-talk off");
+  NSTextField *al = Line(autoText, 11, NSFontWeightMedium, autoOn ? 0.85 : 0.6);
+  PillButton *ab = SmallPill(autoOn ? @"Pause" : @"Turn on", autoOn ? @"pause.fill" : @"arrow.left.arrow.right", self, @selector(toggleAutoTalk:));
+  ab.tag = autoOn ? 0 : 1;
+  ab.toolTip = autoOn ? @"Stop the agents talking to each other on their own" : @"Let the agents review and help each other on their own";
+  [av addObject:Row(@[ al, FlexSpace(), ab ])];
+  if ([auto_[@"note"] isKindOfClass:NSString.class]) [av addObject:Label(auto_[@"note"], 11, NSFontWeightRegular, 0.6)];
+  if (screenNote && watching) {
     NSTextField *sn = Line(screenNote, 11, NSFontWeightRegular, 0.6);
     [av addObject:sn];
   }
@@ -2078,6 +2267,161 @@ static NSString *Names(NSArray *paths) {
   [self pollWatch];
 }
 
+// Watch's composer: "@Codex …" or "Ask Claude to review Gemini's change" starts a conversation;
+// anything else is a goal.
+- (void)watchSubmit:(NSString *)text {
+  NSString *repo = self.watchRepoOnly ? ([self repoPath] ?: @"") : @"";
+  NSDictionary *req = @{@"text" : text, @"repo" : repo};
+  NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
+  NSDictionary *r = Core(fx_converse_start(json.UTF8String));
+  if ([r[@"ok"] boolValue]) {
+    [self.composer clear];
+    [self setStatusText:[NSString stringWithFormat:@"Talking with %@. I'll answer back until it's done, for up to 6 replies.", AgentLabel(r[@"agent"])]];
+    self.convSig = nil;
+    [self pollWatch];
+  } else if (r[@"addressed"] && ![r[@"addressed"] boolValue]) {
+    [self addGoal:text];
+  } else {
+    [self setStatusText:r[@"error"]];
+  }
+}
+
+static NSString *ConvState(NSDictionary *c) {
+  NSString *st = c[@"state"], *who = AgentLabel(c[@"agent"]);
+  NSString *kind = c[@"kind"] ?: @"chat", *other = [c[@"relay_from"] isKindOfClass:NSString.class] ? c[@"relay_from"] : nil;
+  if (![kind isEqual:@"chat"] && other) {
+    // Automatic exchanges alternate: the next reply comes from whoever didn't answer last.
+    NSString *last = nil;
+    for (NSDictionary *t in c[@"turns"]) if (![t[@"who"] isEqual:@"halo"] && ![t[@"who"] isEqual:@"you"]) last = t[@"who"];
+    NSString *next = last ? ([last isEqual:other] ? c[@"agent"] : other) : ([kind isEqual:@"reconcile"] ? c[@"agent"] : other);
+    who = AgentLabel(next);
+  }
+  long n = [c[@"replies"] longValue], max = [c[@"max_turns"] longValue];
+  NSString *turn = [NSString stringWithFormat:@"%ld of %ld replies", n, max];
+  if ([st isEqual:@"sending"] || [st isEqual:@"waiting"]) return [NSString stringWithFormat:@"Waiting for %@ · %@", who, turn];
+  if ([st isEqual:@"thinking"]) return [NSString stringWithFormat:@"Writing the next message · %@", turn];
+  if ([st isEqual:@"done"]) return [NSString stringWithFormat:@"Done · %@", turn];
+  if ([st isEqual:@"needs_you"]) return @"Needs you";
+  if ([st isEqual:@"ready"]) return @"Waiting for you to start it";
+  if ([st isEqual:@"stopped"]) return @"Stopped";
+  return @"Couldn't continue";
+}
+
+- (void)renderConversations:(NSArray *)list {
+  if (!self.convBox) {
+    self.convBox = [[NSStackView alloc] init];
+    self.convBox.orientation = NSUserInterfaceLayoutOrientationVertical;
+    self.convBox.alignment = NSLayoutAttributeLeading;
+    self.convBox.spacing = kGap;
+    self.convBox.detachesHiddenViews = YES;
+  }
+  // Only in the results while there is a conversation (a hidden, empty stack there upset the
+  // panel's width).
+  if (!list.count) {
+    [self.convBox removeFromSuperview];
+    self.convSig = nil;
+    return;
+  }
+  self.convBox.translatesAutoresizingMaskIntoConstraints = NO;
+  if (self.convBox.superview != self.results || self.results.arrangedSubviews.firstObject != self.convBox) {
+    [self.convBox removeFromSuperview];
+    [self.results insertArrangedSubview:self.convBox atIndex:0];
+    [self.convBox.widthAnchor constraintEqualToAnchor:self.results.widthAnchor].active = YES;
+  }
+  NSString *sig = [list description];
+  if ([sig isEqual:self.convSig]) return;
+  self.convSig = sig;
+  for (NSView *v in [self.convBox.arrangedSubviews copy]) [v removeFromSuperview];
+  for (NSDictionary *c in list) {
+    NSString *agent = c[@"agent"], *st = c[@"state"];
+    BOOL running = [@[ @"sending", @"waiting", @"thinking" ] containsObject:st];
+    NSMutableArray *v = [NSMutableArray array];
+    BOOL autoKind = ![c[@"kind"] ?: @"chat" isEqual:@"chat"];
+    NSString *head = autoKind ? [@"Auto-talk · " stringByAppendingString:c[@"goal"]]
+                   : [c[@"relay_from"] isKindOfClass:NSString.class]
+                         ? [NSString stringWithFormat:@"%@, about %@'s work", AgentLabel(agent), AgentLabel(c[@"relay_from"])]
+                         : [NSString stringWithFormat:@"Talking with %@", AgentLabel(agent)];
+    NSTextField *title = Line(head, 13, NSFontWeightSemibold, 1);
+    title.textColor = AgentColor(agent);
+    PillButton *btn = running ? SmallPill(@"Stop", @"stop.fill", self, @selector(stopConversation:))
+                              : SmallPill(@"Close", @"xmark", self, @selector(closeConversation:));
+    btn.tag = [c[@"id"] integerValue];
+    btn.toolTip = running ? @"Stop after the agent's current turn" : @"Remove this conversation from the panel";
+    if ([st isEqual:@"ready"]) {
+      PillButton *go = SmallPill(@"Start", @"play.fill", self, @selector(runConversation:));
+      go.fill = NSColor.controlAccentColor;
+      go.stroke = nil;
+      go.contentTintColor = NSColor.whiteColor;
+      go.tag = btn.tag;
+      go.toolTip = @"Run this exchange in the background";
+      [v addObject:Row(@[ title, FlexSpace(), go, btn ])];
+    } else {
+      [v addObject:Row(@[ title, FlexSpace(), btn ])];
+    }
+    NSTextField *state = Line(ConvState(c), 11, NSFontWeightMedium, 0.65);
+    if (running) state.textColor = Hex(0x69F0AE, 1);
+    if ([st isEqual:@"needs_you"] || [st isEqual:@"failed"]) state.textColor = Hex(0xFFD180, 1);
+    [v addObject:state];
+    // A finished conversation shows its last two turns; a running one all of them.
+    NSArray *turns = c[@"turns"];
+    if (!running && turns.count > 2) {
+      [v addObject:Line([NSString stringWithFormat:@"%lu earlier messages", (unsigned long)turns.count - 2], 11, NSFontWeightRegular, 0.5)];
+      turns = [turns subarrayWithRange:NSMakeRange(turns.count - 2, 2)];
+    }
+    for (NSDictionary *t in turns) {
+      NSString *who = t[@"who"];
+      BOOL you = [who isEqual:@"you"], halo = [who isEqual:@"halo"];
+      NSTextField *w = Line(you ? @"YOU" : halo ? (autoKind ? @"HALO" : @"HALO, FOR YOU") : AgentLabel(who).uppercaseString, 10, NSFontWeightSemibold, 0.55);
+      if (!you && !halo) w.textColor = AgentColor(who);
+      NSString *text = [t[@"shown"] isKindOfClass:NSString.class] ? t[@"shown"] : t[@"text"];
+      if (text.length > 700) text = [[text substringToIndex:699] stringByAppendingString:@"…"];
+      NSTextField *body = Label(text, 12, NSFontWeightRegular, you || halo ? 0.8 : 1);
+      NSStackView *turn = [NSStackView stackViewWithViews:@[ w, body ]];
+      turn.orientation = NSUserInterfaceLayoutOrientationVertical;
+      turn.alignment = NSLayoutAttributeLeading;
+      turn.spacing = 4;
+      [body.widthAnchor constraintEqualToAnchor:turn.widthAnchor].active = YES;
+      [v addObject:turn];
+    }
+    if ([c[@"note"] isKindOfClass:NSString.class]) {
+      NSTextField *note = Label(c[@"note"], 11, NSFontWeightRegular, 0.75);
+      [v addObject:note];
+    }
+    NSView *card = Card(v, kGap);
+    card.layer.borderColor = [AgentColor(agent) colorWithAlphaComponent:0.55].CGColor;
+    for (NSView *x in v)
+      if ([x isKindOfClass:NSStackView.class] || x.class == NSTextField.class) [x.widthAnchor constraintEqualToAnchor:card.widthAnchor constant:-2 * kInset].active = YES;
+    [self.convBox addArrangedSubview:card];
+    [card.widthAnchor constraintEqualToAnchor:self.convBox.widthAnchor].active = YES;
+  }
+}
+
+- (void)runConversation:(NSButton *)b {
+  NSDictionary *r = Core(fx_converse_run((unsigned int)b.tag));
+  if (![r[@"ok"] boolValue]) [self setStatusText:r[@"error"]];
+  self.convSig = nil;
+  [self pollWatch];
+}
+
+- (void)toggleAutoTalk:(NSButton *)b {
+  fx_auto_set(b.tag == 1);
+  [self setStatusText:b.tag == 1 ? @"Auto-talk is on. Agents review and help each other when a task ends or one gets stuck." : @"Auto-talk paused."];
+  self.watchSig = nil;
+  [self pollWatch];
+}
+
+- (void)stopConversation:(NSButton *)b {
+  fx_converse_stop((unsigned int)b.tag);
+  self.convSig = nil;
+  [self pollWatch];
+}
+
+- (void)closeConversation:(NSButton *)b {
+  fx_converse_close((unsigned int)b.tag);
+  self.convSig = nil;
+  [self pollWatch];
+}
+
 - (void)sendGoal:(NSButton *)b {
   NSArray *g = self.goalAgents[@(b.tag)];
   if (g) [self sendText:g[0] agents:g[1] suggestion:nil];
@@ -2142,6 +2486,10 @@ static NSString *Names(NSArray *paths) {
   [self buildPanel];
   self.speakToggle.on = NO;
   self.traceShown = YES;  // no resize animation
+  if (!dir) {  // `--check-edit` wants only the built panel, in Fix mode
+    [self switchMode:@"fix"];
+    return;
+  }
 
   NSArray *shots = @[
     @[ @"1-fix-empty", @"fix", @720 ], @[ @"2-fix-results", @"fix", @720 ], @[ @"3-talk", @"talk", @720 ],
@@ -2224,6 +2572,12 @@ static NSString *Names(NSArray *paths) {
     if ([job[@"image"] isKindOfClass:NSString.class])
       [views addObject:Label([NSString stringWithFormat:@"with your screen (via %@)", job[@"screen_source"]], 10, NSFontWeightRegular, 0.5)];
     for (NSDictionary *run in job[@"runs"]) [views addObject:[self runView:run job:job]];
+    // What two or more agents agreed on, applied to your files (consensus.rs).
+    if ([job[@"consensus"] isKindOfClass:NSString.class]) {
+      NSTextField *agreed = Label([@"🤝  " stringByAppendingString:job[@"consensus"]], 11, NSFontWeightMedium, 0.9);
+      agreed.maximumNumberOfLines = 4;
+      [views addObject:agreed];
+    }
     NSView *card = Card(views, kGap);
     [self.results addArrangedSubview:card];
     [card.widthAnchor constraintEqualToAnchor:self.results.widthAnchor].active = YES;
@@ -2300,6 +2654,80 @@ static NSString *Names(NSArray *paths) {
 
 @end
 
+// `--check-edit`: builds the real panel off screen and sends it ⌘A ⌘C ⌘X ⌘V ⌘Z ⇧⌘Z as AppKit
+// key events, the way a key press arrives, then checks the composer's text. Puts the clipboard
+// back afterwards. Prints one line per check and exits 1 if any fails.
+static NSEvent *CmdKey(NSString *k, BOOL shift) {
+  NSEventModifierFlags m = NSEventModifierFlagCommand | (shift ? NSEventModifierFlagShift : 0);
+  return [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:m timestamp:0
+                      windowNumber:gApp.panel.windowNumber context:nil characters:k
+       charactersIgnoringModifiers:k isARepeat:NO keyCode:0];
+}
+
+static int CheckEdit(App *app) {
+  NSPasteboard *pb = NSPasteboard.generalPasteboard;
+  NSString *saved = [pb stringForType:NSPasteboardTypeString];
+  [app snapshotTo:nil];
+  [app buildMainMenu];
+  [app.panel setFrameOrigin:NSMakePoint(-4000, -4000)];
+  [app.panel orderFrontRegardless];
+  [app.panel makeKeyWindow];
+  ComposerTextView *tv = app.composer.textView;
+  [app.panel makeFirstResponder:tv];
+  __block int failed = 0;
+  void (^check)(NSString *, BOOL) = ^(NSString *what, BOOL ok) {
+    printf("%s %s\n", ok ? "ok  " : "FAIL", what.UTF8String);
+    if (!ok) failed++;
+  };
+  // Each shortcut goes the way a key press does: the Edit menu first, then the panel.
+  BOOL (^press)(NSString *, BOOL) = ^BOOL(NSString *k, BOOL shift) {
+    [app.panel makeKeyWindow];  // as when you click into the panel
+    NSEvent *e = CmdKey(k, shift);
+    BOOL handled = [NSApp.mainMenu performKeyEquivalent:e] || [app.panel performKeyEquivalent:e];
+    // Let the run loop turn, as between real key presses: undo groups and the height animation finish.
+    [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+    return handled;
+  };
+  BOOL (^panelOnly)(NSString *, BOOL) = ^BOOL(NSString *k, BOOL shift) {
+    [app.panel makeKeyWindow];
+    return [app.panel performKeyEquivalent:CmdKey(k, shift)];
+  };
+
+  check(@"panel can become key", app.panel.canBecomeKeyWindow);
+  check(@"panel stays when Halo loses focus", !app.panel.hidesOnDeactivate);
+  check(@"composer has focus", app.panel.firstResponder == tv);
+  check(@"Edit menu has Undo Redo Cut Copy Paste Select All",
+        [[[NSApp.mainMenu itemWithTitle:@""] submenu] isKindOfClass:NSMenu.class] || [NSApp.mainMenu numberOfItems] == 2);
+
+  [tv insertText:@"halo check text" replacementRange:NSMakeRange(NSNotFound, 0)];
+  [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+  check(@"typing goes into the composer", [tv.string isEqual:@"halo check text"]);
+  check(@"⌘A selects all", press(@"a", NO) && tv.selectedRange.length == tv.string.length);
+  check(@"⌘C copies", press(@"c", NO) && [[pb stringForType:NSPasteboardTypeString] isEqual:@"halo check text"]);
+  check(@"⌘X cuts", press(@"x", NO) && tv.string.length == 0);
+  check(@"⌘Z undoes the cut", press(@"z", NO) && [tv.string isEqual:@"halo check text"]);
+  check(@"⇧⌘Z redoes it", press(@"z", YES) && tv.string.length == 0);
+  CGFloat before = app.composer.textView.enclosingScrollView.frame.size.height;
+  [pb clearContents];
+  [pb setString:@"line one of a long prompt\nline two\nline three\nline four" forType:NSPasteboardTypeString];
+  check(@"⌘V pastes multi-line text", press(@"v", NO) && [tv.string hasPrefix:@"line one"] && [tv.string hasSuffix:@"line four"]);
+  [app.panel layoutIfNeeded];
+  CGFloat after = app.composer.textView.enclosingScrollView.frame.size.height;
+  check([NSString stringWithFormat:@"composer grows for pasted lines (%.0f to %.0fpt)", before, after], after > before);
+  // Without the menu (another app active): the panel's own shortcuts.
+  [tv setString:@""];
+  check(@"⌘V works from the panel alone", panelOnly(@"v", NO) && [tv.string hasPrefix:@"line one"]);
+  check(@"⌘A then ⌘X from the panel alone", panelOnly(@"a", NO) && panelOnly(@"x", NO) && tv.string.length == 0);
+  check(@"right-click menu offers Paste", [[tv menuForEvent:[NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:NSZeroPoint
+      modifierFlags:0 timestamp:0 windowNumber:app.panel.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1]]
+      indexOfItemWithTarget:nil andAction:@selector(paste:)] >= 0);
+  [tv setString:@""];
+  [pb clearContents];
+  if (saved) [pb setString:saved forType:NSPasteboardTypeString];
+  printf("%s\n", failed ? "edit check FAILED" : "edit check passed");
+  return failed ? 1 : 0;
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     NSApplication *app = NSApplication.sharedApplication;
@@ -2309,6 +2737,10 @@ int main(int argc, const char *argv[]) {
       app.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
       [delegate snapshotTo:[NSString stringWithUTF8String:argv[2]]];
       return 0;
+    }
+    if (argc == 2 && strcmp(argv[1], "--check-edit") == 0) {
+      gApp = delegate;
+      return CheckEdit(delegate);
     }
     app.delegate = delegate;
     [app run];

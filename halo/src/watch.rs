@@ -170,6 +170,29 @@ fn is_test(cmd: &str) -> bool {
         .any(|t| c.contains(t))
 }
 
+/// What a command does, for its label: without a leading `cd DIR &&` (or `;`) and without
+/// `VAR=value` prefixes ("PYTHONDONTWRITEBYTECODE=1 python3 -m unittest" → "python3 -m unittest").
+pub fn cmd_label(cmd: &str) -> String {
+    let mut c = cmd.trim();
+    loop {
+        if let Some(r) = c.strip_prefix("cd ") {
+            if let Some(p) = r.find("&&").or_else(|| r.find(';')) {
+                c = r[p..].trim_start_matches("&&").trim_start_matches(';').trim_start();
+                continue;
+            }
+        }
+        let first = c.split_whitespace().next().unwrap_or("");
+        if let Some((k, _)) = first.split_once('=') {
+            if !k.is_empty() && k.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_') {
+                c = c[first.len()..].trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    if c.is_empty() { cmd.trim().to_string() } else { c.to_string() }
+}
+
 fn norm(cmd: &str) -> String {
     cmd.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -268,7 +291,7 @@ fn tool_step(name: &str, input: &Value, at: u128, call: Option<String>) -> Step 
     if matches!(lname.as_str(), "bash" | "shell" | "exec_command" | "run_command" | "run_shell_command" | "local_shell") || (cmd.is_some() && file.is_none()) {
         let c = cmd.unwrap_or_default();
         st.kind = "command";
-        st.label = short(&c, 40);
+        st.label = short(&cmd_label(&c), 40);
         st.key = Some(norm(&c));
     } else if lname.contains("edit") || lname.contains("write") || lname == "apply_patch" || lname == "replace" {
         if let Some(f) = file {
@@ -390,6 +413,19 @@ fn codex_script(input: &str) -> (Vec<String>, Vec<String>) {
                 }
             }
             cmds.push(out);
+        }
+    }
+    if cmds.is_empty() && input.contains("exec_command") {
+        // A batch: `["cat a", "cat b"].map(cmd => tools.exec_command({cmd}))`.
+        if let Some(open) = input.find("[\"").or_else(|| input.find("['")) {
+            let body = &input[open + 1..];
+            let end = body.find(']').unwrap_or(body.len());
+            for part in body[..end].split(',') {
+                let t = part.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+                if !t.is_empty() {
+                    cmds.push(t.replace("\\n", " "));
+                }
+            }
         }
     }
     let mut files = Vec::new();
@@ -615,10 +651,33 @@ fn tail(p: &Path) -> String {
 }
 
 pub fn parse(agent: &str, text: &str) -> Session {
-    match agent {
+    let mut s = match agent {
         "claude" => parse_claude(text),
         "codex" => parse_codex(text),
         _ => parse_gemini(text),
+    };
+    relative_files(&mut s);
+    s
+}
+
+/// Files under the session's folder, as paths from that folder, so agents that log
+/// `/work/app/src/a.ts` and `src/a.ts` are seen editing the same file.
+fn relative_files(s: &mut Session) {
+    if s.cwd.is_none() {
+        // Gemini's log names no folder: use the git repo that holds the files it edited.
+        let first = s.steps.iter().filter(|st| st.kind == "edit").filter_map(|st| st.key.clone()).find(|k| k.starts_with('/'));
+        s.cwd = first.and_then(|f| Path::new(&f).ancestors().skip(1).find(|d| d.join(".git").exists()).map(|d| d.to_string_lossy().to_string()));
+    }
+    let Some(cwd) = s.cwd.clone() else { return };
+    let root = format!("{}/", cwd.trim_end_matches('/'));
+    let rel = |f: &str| f.strip_prefix(&root).map(|r| r.to_string()).unwrap_or_else(|| f.to_string());
+    for st in s.steps.iter_mut().filter(|st| st.kind == "edit") {
+        if let Some(k) = st.key.as_mut() {
+            *k = rel(k);
+        }
+    }
+    for f in s.files.iter_mut() {
+        *f = rel(f);
     }
 }
 
@@ -800,7 +859,7 @@ fn key_id(kind: &str, k: &str) -> String {
         let parts: Vec<&str> = k.trim_end_matches('/').rsplit('/').take(2).collect();
         format!("file:{}", parts.into_iter().rev().collect::<Vec<_>>().join("/"))
     } else {
-        format!("cmd:{}", norm(k))
+        format!("cmd:{}", norm(&cmd_label(k)))
     }
 }
 
@@ -838,15 +897,101 @@ fn state(s: &Session, now: u128) -> (String, Option<String>) {
     (st, stuck)
 }
 
+// ---------------------------------------------------------------- The gate
+
+/// Watch looks (screen checks, new steps) only while development is happening: the agent's
+/// host is open (its CLI is running, or Antigravity / the Claude app / an IDE that runs it) and
+/// its task is in progress (its log moved in the last `idle_ms`, or a step it started is still
+/// open). A finished turn (Codex task_complete, Claude end_turn, Gemini DONE), a quiet log or a
+/// closed host pauses it; the next task's first log line resumes it.
+pub fn active(s: &Session, now: u128, idle_ms: u128, host_open: bool) -> bool {
+    if !host_open || s.idle {
+        return false;
+    }
+    let since = now.saturating_sub(s.last_event);
+    let open = s.steps.iter().any(|st| st.end.is_none() && st.kind != "think");
+    since < idle_ms || (open && since < GONE_MS)
+}
+
+/// Which agents' hosts are open, from the process list (`ps -axo command=`).
+pub fn hosts_from(ps: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for line in ps.lines() {
+        let l = line.trim();
+        let argv0 = l.split_whitespace().next().unwrap_or("");
+        let name = argv0.rsplit('/').next().unwrap_or("").to_lowercase();
+        let args = l.to_lowercase();
+        // Node CLIs show up as `node /path/to/codex ...`; look at the script too.
+        let script = l.split_whitespace().nth(1).map(|a| a.rsplit('/').next().unwrap_or("").to_lowercase()).unwrap_or_default();
+        let is = |w: &str| name == w || ((name == "node" || name == "bun") && script == w);
+        if is("codex") || args.contains("@openai/codex") || args.contains("codex app-server") {
+            out.insert("codex".to_string());
+        }
+        if is("claude") || args.contains("@anthropic-ai/claude-code") || args.contains("claude.app/contents/macos/claude") {
+            out.insert("claude".to_string());
+        }
+        if is("gemini") || is("agy") || args.contains("@google/gemini-cli") || args.contains("antigravity.app/contents/macos") {
+            out.insert("gemini".to_string());
+        }
+    }
+    out
+}
+
+/// The open hosts right now (the process list, read at most every 5 seconds).
+pub fn hosts() -> HashSet<String> {
+    static C: OnceLock<Mutex<(u128, HashSet<String>)>> = OnceLock::new();
+    let c = C.get_or_init(|| Mutex::new((0, HashSet::new())));
+    let now = crate::util::now_ms();
+    let mut g = c.lock().unwrap();
+    if now.saturating_sub(g.0) > 5000 {
+        let ps = std::process::Command::new("/bin/ps").args(["-axo", "command="]).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        *g = (now, hosts_from(&ps));
+    }
+    g.1.clone()
+}
+
+fn idle_ms() -> u128 {
+    crate::engine::watch_idle_mins().max(1) as u128 * 60_000
+}
+
+/// Agents with a task in progress right now (what the screen may look at).
+pub fn working(now: u128) -> Vec<String> {
+    let h = hosts();
+    sessions(None).into_iter().filter(|s| active(s, now, idle_ms(), h.contains(&s.agent))).map(|s| s.agent).collect()
+}
+
 /// Everything Watch shows: a trace in the timeline's format (one root span per agent lane,
 /// steps under it, each step marked same/different) and per-agent stats.
 pub fn snapshot(repo: Option<&str>, now: u128) -> Value {
     let mut sessions: Vec<Session> = sessions(repo).into_iter().filter(|s| now.saturating_sub(s.last_event) < 24 * 60 * 60 * 1000).collect();
     let note = crate::help::merge_screen(&mut sessions, now);
+    let h = hosts();
+    let on: Vec<String> = sessions.iter().filter(|s| s.agent != "claude-app" && active(s, now, idle_ms(), h.contains(&s.agent))).map(|s| s.agent.clone()).collect();
+    for s in sessions.iter_mut() {
+        if !crate::help::allowed(&s.agent, &on) {
+            s.screen_wait = false; // a prompt seen during a finished task is not waiting any more
+        }
+    }
     let mut v = build(&sessions, &current_goals(), now);
+    add_gate(&mut v, &on, &h);
+    crate::auto::consider(&sessions, &v, now);
+    crate::auto::add(&mut v, now);
     crate::help::consider(&v);
     add_help(&mut v, note);
     v
+}
+
+/// Watching or paused, overall and per agent (`host_open`, `watching`).
+pub fn add_gate(v: &mut Value, on: &[String], hosts: &HashSet<String>) {
+    if let Some(agents) = v["agents"].as_array_mut() {
+        for a in agents {
+            let name = a["agent"].as_str().unwrap_or("").to_string();
+            let key = if name == "claude-app" { "claude".to_string() } else { name.clone() };
+            a["watching"] = json!(on.contains(&key));
+            a["host_open"] = json!(hosts.contains(&key));
+        }
+    }
+    v["gate"] = json!({ "watching": !on.is_empty(), "agents": on, "idle_mins": crate::engine::watch_idle_mins() });
 }
 
 /// Agents whose logs moved in the last two minutes, newest first (for telling which terminal
@@ -869,6 +1014,7 @@ fn add_help(v: &mut Value, note: Option<String>) {
     }
     v["suggestions"] = Value::Array(open.iter().map(crate::help::suggestion_json).collect());
     v["screen"] = json!({ "note": note, "interval_s": crate::engine::watch_screen_secs() });
+    v["conversations"] = crate::converse::list_json();
 }
 
 /// Which steps break which goals: (session index, step index) -> goal ids.
@@ -1091,6 +1237,41 @@ pub fn fixture(now: u128) -> Value {
         }
     }
     v["screen"] = json!({ "note": null, "interval_s": 5 });
+    let on = vec!["codex".to_string(), "claude".to_string()];
+    let hosts: HashSet<String> = ["codex", "claude", "gemini"].iter().map(|s| s.to_string()).collect();
+    add_gate(&mut v, &on, &hosts);
+    v["auto"] = json!({ "on": true, "enabled": true, "paused": false, "this_hour": 2, "cap": 10, "note": null });
+    if let Some(agents) = v["agents"].as_array_mut() {
+        for a in agents {
+            a["talks"] = json!(if a["agent"] == "gemini" { 0 } else { 2 });
+        }
+    }
+    let lanes: Vec<(String, u64)> = v["trace"]["spans"].as_array().map(|s| s.iter().filter(|x| x["kind"] == "agent").filter_map(|x| Some((x["id"].as_str()?.to_string(), x["start_ms"].as_u64()?))).collect()).unwrap_or_default();
+    if let (Some(c), Some(l)) = (lanes.iter().find(|x| x.0 == "codex-lane"), lanes.iter().find(|x| x.0 == "claude-lane")) {
+        let at = c.1.max(l.1) + 60_000;
+        if let Some(spans) = v["trace"]["spans"].as_array_mut() {
+            spans.push(json!({ "id": "talk-0-a", "parent_id": "codex-lane", "label": "→ Claude Code", "kind": "talk", "status": "ok", "start_ms": at, "end_ms": at, "detail": "Halo passed this to Claude Code", "short": "auto-talk", "attempt": 1, "link": "talk-0-b" }));
+            spans.push(json!({ "id": "talk-0-b", "parent_id": "claude-lane", "label": "from Codex", "kind": "talk", "status": "ok", "start_ms": at, "end_ms": at, "detail": "from Codex through Halo", "short": "auto-talk", "attempt": 1, "link": "talk-0-a" }));
+        }
+    }
+    v["conversations"] = json!([{
+        "id": 2, "agent": "codex", "goal": "Claude Code reviews Codex's change", "relay_from": "claude", "channel": "auto", "kind": "review",
+        "state": "waiting", "note": null, "max_turns": 6, "replies": 2,
+        "turns": [
+            {"who": "claude", "text": "CHANGES: cart.ts rounds the total before applying the discount, so 3 × $0.10 with 10% off comes out $0.30 instead of $0.27, and the test only checks whole dollars.", "at": now - 80_000},
+            {"who": "halo", "text": "x", "shown": "Passed Claude Code's findings to Codex", "at": now - 75_000},
+            {"who": "codex", "text": "Moved the rounding after the discount and added a cents test. 14/14 pass.", "at": now - 20_000},
+            {"who": "halo", "text": "x", "shown": "Asked Claude Code to review again (round 2)", "at": now - 18_000}
+        ]
+    }, {
+        "id": 1, "agent": "codex", "goal": "also add a --json flag to list", "relay_from": null, "channel": "cli",
+        "state": "waiting", "note": null, "max_turns": 6, "replies": 1,
+        "turns": [
+            {"who": "you", "text": "also add a --json flag to list", "at": now - 90_000},
+            {"who": "codex", "text": "Added `--json` to `list`: it prints the todos as a JSON array. I didn't add a test for it yet.", "at": now - 60_000},
+            {"who": "halo", "text": "Add a test for list --json, then run the whole test suite.", "at": now - 55_000}
+        ]
+    }]);
     v
 }
 
@@ -1110,6 +1291,53 @@ mod tests {
         assert_eq!(parse_time("1970-01-01T05:30:00+05:30"), Some(0));
         assert_eq!(parse_time("1970-01-01T00:00:00.25Z"), Some(250));
         assert!(parse_time(T).is_some());
+    }
+
+    #[test]
+    fn gate_follows_the_task() {
+        let mut s = Session { agent: "codex".into(), last_event: 1_000_000, ..Default::default() };
+        assert!(active(&s, 1_000_000 + 60_000, 180_000, true), "working");
+        assert!(!active(&s, 1_000_000 + 60_000, 180_000, false), "host closed");
+        assert!(!active(&s, 1_000_000 + 200_000, 180_000, true), "quiet past the idle time");
+        s.steps.push(Step { kind: "command", start: 1_000_000, end: None, ..Default::default() });
+        assert!(active(&s, 1_000_000 + 200_000, 180_000, true), "a long command is still running");
+        s.idle = true;
+        assert!(!active(&s, 1_000_000 + 1_000, 180_000, true), "task done");
+    }
+
+    #[test]
+    fn command_labels_and_codex_batches() {
+        assert_eq!(cmd_label("PYTHONDONTWRITEBYTECODE=1 python3 -m unittest"), "python3 -m unittest");
+        assert_eq!(cmd_label("cd /tmp/x && CI=1 npm test"), "npm test");
+        assert_eq!(cmd_label("cd sub; ls"), "ls");
+        assert_eq!(cmd_label("echo a=b"), "echo a=b");
+        let (c, f) = codex_script(r#"await Promise.allSettled(["cat a.py","cat b.py","ls"].map(cmd => tools.exec_command({cmd})))"#);
+        assert_eq!(c, vec!["cat a.py", "cat b.py", "ls"]);
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn same_command_and_file_across_folders() {
+        let mut a = Session { agent: "codex".into(), cwd: Some("/w/one".into()), ..Default::default() };
+        a.steps.push(Step { kind: "edit", key: Some("slugify.py".into()), start: 1, ..Default::default() });
+        a.steps.push(Step { kind: "command", key: Some("PYTHONDONTWRITEBYTECODE=1 python3 -m unittest".into()), start: 2, ..Default::default() });
+        let mut b = Session { agent: "gemini".into(), cwd: Some("/w/two".into()), ..Default::default() };
+        b.steps.push(Step { kind: "edit", key: Some("/w/two/slugify.py".into()), start: 1, ..Default::default() });
+        b.steps.push(Step { kind: "command", key: Some("python3 -m unittest".into()), start: 2, ..Default::default() });
+        relative_files(&mut a);
+        relative_files(&mut b);
+        let m = matches(&[a, b]);
+        assert_eq!(m[0], vec![Some("same"), Some("same")]);
+        assert_eq!(m[1], vec![Some("same"), Some("same")]);
+    }
+
+    #[test]
+    fn hosts_from_the_process_list() {
+        let ps = "/usr/local/bin/codex\nnode /opt/homebrew/bin/gemini -p x\n/Applications/Antigravity.app/Contents/MacOS/Electron\n/usr/bin/vim notes.txt\n";
+        let h = hosts_from(ps);
+        assert!(h.contains("codex") && h.contains("gemini") && !h.contains("claude"));
+        assert!(hosts_from("/Users/x/.local/bin/claude --resume\n").contains("claude"));
+        assert!(hosts_from("/bin/zsh -c echo codex-notes\n").is_empty());
     }
 
     #[test]
