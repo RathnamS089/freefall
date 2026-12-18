@@ -1,4 +1,4 @@
-// Fix This: the thin Objective-C AppKit shell. A menu bar icon and a floating panel with an
+// Halo: the thin Objective-C AppKit shell. A menu bar icon and a floating panel with an
 // animated radial gradient; microphone and speech (on-device) and spoken replies. All the work
 // (screen via Freefall, agents, branches, reviews, merges) is in the Rust core, see fixcore.h.
 
@@ -13,6 +13,7 @@ static NSString *const kAgents[] = {@"claude", @"codex", @"gemini"};
 static NSString *AgentLabel(NSString *a) {
   if ([a isEqual:@"claude"]) return @"Claude";
   if ([a isEqual:@"codex"]) return @"Codex";
+  if ([a isEqual:@"claude-app"]) return @"Claude app";
   return @"Gemini";
 }
 
@@ -26,6 +27,21 @@ static id Core(char *s) {
 
 static NSColor *Hex(uint32_t rgb, CGFloat a) {
   return [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0 green:((rgb >> 8) & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:a];
+}
+
+// One grid for the whole panel: 16pt panel margins and card insets, 8pt gaps, 28pt rail
+// controls (24pt for small pills), 16pt card corners. Every card, lane label and stats row
+// starts at the same left edge: the panel margin plus the card inset.
+static const CGFloat kMargin = 16, kGap = 8, kInset = 16, kCardRadius = 16, kPanelRadius = 20;
+static const CGFloat kRail = 28, kSmallPill = 24;
+
+// The one card look (results, Watch cards and the timeline).
+static void StyleCard(NSView *v) {
+  v.wantsLayer = YES;
+  v.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.5].CGColor;
+  v.layer.cornerRadius = kCardRadius;
+  v.layer.borderWidth = 1;
+  v.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.12].CGColor;
 }
 
 #pragma mark - Gradient background
@@ -69,7 +85,9 @@ static NSColor *Hex(uint32_t rgb, CGFloat a) {
 // A waterfall of the newest fix run's spans (from fx_trace): header, time ruler, one row per
 // span with its kind icon, name (children indented), a bar placed by start/end, detail and
 // duration; a playhead at "now" while it runs. Click a row for its detail.
-static const CGFloat kTPad = 10, kTHeader = 28, kTRuler = 20, kTRow = 20;
+// Rows sit on the 8pt grid; the left padding equals a card's inset so lane labels line up
+// with the text in the cards above.
+static const CGFloat kTPad = 16, kTHeader = 32, kTRuler = 24, kTRow = 24;
 
 static NSString *Dur(double ms) {
   if (ms < 1000) return [NSString stringWithFormat:@"%.0fms", ms];
@@ -90,6 +108,7 @@ static NSColor *AgentColor(NSString *agent) {
   if ([agent isEqual:@"codex"]) return Hex(0x2979FF, 1);
   if ([agent isEqual:@"claude"]) return Hex(0xFF6D00, 1);
   if ([agent isEqual:@"gemini"]) return Hex(0x00E676, 1);
+  if ([agent isEqual:@"claude-app"]) return Hex(0xE040FB, 1);
   return Hex(0xFFD600, 1);
 }
 
@@ -128,7 +147,7 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
       [roots addObject:sp];
     }
   }
-  NSArray *order = @[ @"agent.codex", @"agent.claude", @"agent.gemini" ];
+  NSArray *order = @[ @"agent.codex", @"agent.claude", @"agent.claude-app", @"agent.gemini" ];
   [roots sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
     NSUInteger ia = [order indexOfObject:a[@"label"]], ib = [order indexOfObject:b[@"label"]];
     if (ia != ib) return ia < ib ? NSOrderedAscending : NSOrderedDescending;
@@ -156,7 +175,10 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
   self.needsDisplay = YES;
 }
 
-- (CGFloat)contentHeight { return kTHeader + kTRuler + self.rows.count * kTRow + 6; }
+- (CGFloat)contentHeight { return kTHeader + kTRuler + self.rows.count * kTRow + 8; }
+
+// Watch traces compare agents: each step says whether another agent did the same.
+- (BOOL)watching { return [self.trace[@"run_id"] isEqual:@"watch"]; }
 
 - (double)total {
   double t = [self.trace[@"running"] boolValue] ? [self.trace[@"now_ms"] doubleValue] : 0;
@@ -176,25 +198,28 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
   NSFont *small = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightRegular];
   NSColor *white = NSColor.whiteColor, *dim = [NSColor colorWithWhite:1 alpha:0.6];
 
-  // Header: run id, agents and span count, Running/Done pill.
-  NSString *pill = running ? @"Running" : @"Done";
+  // Header: run id (or "Watching"), what it shows, and a Running/Done (Live/Idle) pill.
+  BOOL watch = [self watching];
+  NSString *pill = watch ? (running ? @"Live" : @"Idle") : (running ? @"Running" : @"Done");
   NSColor *pillC = running ? Hex(0xFFD600, 1) : Hex(0x00E676, 1);
   CGFloat pw = TextWidth(pill, small) + 16;
-  NSRect pr = NSMakeRect(NSMaxX(b) - kTPad - pw, 6, pw, 16);
+  NSRect pr = NSMakeRect(NSMaxX(b) - kTPad - pw, 8, pw, 16);
   [[pillC colorWithAlphaComponent:0.16] setFill];
   [[NSBezierPath bezierPathWithRoundedRect:pr xRadius:8 yRadius:8] fill];
   DrawText(pill, NSInsetRect(pr, 0, 1.5), small, pillC, NSTextAlignmentCenter);
-  NSString *runId = [NSString stringWithFormat:@"run %@", self.trace[@"run_id"]];
+  NSString *runId = watch ? @"Watching" : [NSString stringWithFormat:@"run %@", self.trace[@"run_id"]];
   CGFloat rw = TextWidth(runId, monoB);
-  DrawText(runId, NSMakeRect(kTPad, 7, rw + 2, 16), monoB, white, NSTextAlignmentLeft);
-  NSString *sub = [NSString stringWithFormat:@"codex · claude · gemini · %lu spans", (unsigned long)self.rows.count];
-  DrawText(sub, NSMakeRect(kTPad + rw + 10, 7, NSMinX(pr) - kTPad - rw - 16, 16), mono, dim, NSTextAlignmentLeft);
+  DrawText(runId, NSMakeRect(kTPad, 8, rw + 2, 16), monoB, white, NSTextAlignmentLeft);
+  NSString *sub = watch ? @"last 15 min · = same as another agent · ≠ only this one"
+                        : [NSString stringWithFormat:@"codex · claude · gemini · %lu spans", (unsigned long)self.rows.count];
+  DrawText(sub, NSMakeRect(kTPad + rw + 8, 9, NSMinX(pr) - kTPad - rw - 16, 16), small, dim, NSTextAlignmentLeft);
 
-  // Columns.
+  // Columns: name | same/different (Watch) | bars | detail and duration.
   CGFloat w = b.size.width;
-  CGFloat nameW = MIN(180, floor(w * 0.34));
-  CGFloat rightW = MIN(150, floor(w * 0.28));
-  CGFloat x0 = kTPad + nameW + 8, x1 = w - kTPad - rightW - 8;
+  CGFloat nameW = MIN(176, floor(w * 0.32));
+  CGFloat rightW = MIN(144, floor(w * 0.26));
+  CGFloat matchW = watch ? 16 : 0;
+  CGFloat x0 = kTPad + nameW + 8 + matchW, x1 = w - kTPad - rightW - 8;
   double total = [self total];
   CGFloat (^X)(double) = ^CGFloat(double ms) { return x0 + (x1 - x0) * ms / total; };
   CGFloat top = kTHeader, rowsTop = kTHeader + kTRuler, bottom = rowsTop + self.rows.count * kTRow;
@@ -210,7 +235,7 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
     CGFloat x = round(X(t)) + 0.25;
     [[NSColor colorWithWhite:1 alpha:0.07] setFill];
     NSRectFill(NSMakeRect(x, rowsTop, 0.5, bottom - rowsTop));
-    DrawText(Tick(t), NSMakeRect(x - 30, top + 3, 60, 14), small, dim, NSTextAlignmentCenter);
+    DrawText(Tick(t), NSMakeRect(x - 30, top + 5, 60, 14), small, dim, NSTextAlignmentCenter);
   }
 
   // Rows.
@@ -231,13 +256,17 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
 
     // Icon and name, indented under the parent.
     CGFloat ix = kTPad + [r[@"depth"] intValue] * 12;
-    NSString *sym = [kind isEqual:@"model"] ? @"cpu"
+    BOOL goal = [kind isEqual:@"goal"];
+    if (goal) base = err ? Hex(0xFF5252, 1) : Hex(0xFFD600, 1);
+    NSString *sym = goal ? @"flag.fill"
+                  : [kind isEqual:@"screen"] ? @"eye"
+                  : [kind isEqual:@"model"] ? @"cpu"
                   : [kind isEqual:@"tool"] ? @"wrench.and.screwdriver"
                   : [kind isEqual:@"io"]   ? @"doc.text"
                   : [label hasPrefix:@"review"] ? @"person.2" : @"person.crop.circle";
     NSImage *img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:kind];
     NSImageSymbolConfiguration *cfg = [[NSImageSymbolConfiguration configurationWithPointSize:10 weight:NSFontWeightMedium]
-        configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[ [(err ? base : dim) colorWithAlphaComponent:alpha] ]]];
+        configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[ [(err || goal ? base : dim) colorWithAlphaComponent:alpha] ]]];
     img = [img imageWithSymbolConfiguration:cfg];
     if (img) {
       NSSize s = img.size;
@@ -247,19 +276,46 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
     int attempt = [r[@"attempt"] intValue];
     NSString *badge = attempt > 1 ? [NSString stringWithFormat:@"×%d", attempt] : nil;
     CGFloat nx = ix + 16, nmax = kTPad + nameW - nx - (badge ? 22 : 0);
-    NSColor *nameC = err ? base : [NSColor colorWithWhite:1 alpha:(cached ? 0.45 : ([r[@"depth"] intValue] ? 0.85 : 1))];
+    NSColor *nameC = err || goal ? base : [NSColor colorWithWhite:1 alpha:(cached ? 0.45 : ([r[@"depth"] intValue] ? 0.85 : 1))];
     CGFloat nw = MIN(TextWidth(label, mono) + 2, MAX(nmax, 10));
-    DrawText(label, NSMakeRect(nx, y + 3, nw, 14), [r[@"depth"] intValue] ? mono : monoB, nameC, NSTextAlignmentLeft);
+    DrawText(label, NSMakeRect(nx, y + 5, nw, 14), [r[@"depth"] intValue] ? mono : monoB, nameC, NSTextAlignmentLeft);
     if (badge) {
-      NSRect br = NSMakeRect(nx + nw + 3, y + 4, 19, 12);
+      NSRect br = NSMakeRect(nx + nw + 3, y + 6, 19, 12);
       [[NSColor colorWithWhite:1 alpha:0.14] setFill];
       [[NSBezierPath bezierPathWithRoundedRect:br xRadius:6 yRadius:6] fill];
       DrawText(badge, NSOffsetRect(br, 0, -0.5), [NSFont monospacedSystemFontOfSize:9 weight:NSFontWeightSemibold], white, NSTextAlignmentCenter);
     }
 
-    // Bar.
+    // Same (=) or different (≠) from the other agents.
+    NSString *match = [r[@"match"] isKindOfClass:NSString.class] ? r[@"match"] : nil;
+    if (watch && match) {
+      BOOL same = [match isEqual:@"same"];
+      NSColor *mc = same ? Hex(0x00E676, 1) : Hex(0xFFAB40, 1);
+      NSRect mr = NSMakeRect(kTPad + nameW + 6, y + 5, 14, 14);
+      [[mc colorWithAlphaComponent:0.18] setFill];
+      [[NSBezierPath bezierPathWithOvalInRect:mr] fill];
+      DrawText(same ? @"=" : @"≠", NSOffsetRect(mr, 0, 0.5), [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightBold], mc, NSTextAlignmentCenter);
+    }
+
+    // Bar (a diamond for a goal: the moment it was set).
     double st = [r[@"start_ms"] doubleValue], en = open ? now : [r[@"end_ms"] doubleValue];
     CGFloat bx = X(st), bw = MAX(3, X(en) - bx);
+    if (goal) {
+      NSBezierPath *d = [NSBezierPath bezierPath];
+      CGFloat cy = y + kTRow / 2;
+      [d moveToPoint:NSMakePoint(bx, cy - 5)];
+      [d lineToPoint:NSMakePoint(bx + 5, cy)];
+      [d lineToPoint:NSMakePoint(bx, cy + 5)];
+      [d lineToPoint:NSMakePoint(bx - 5, cy)];
+      [d closePath];
+      [base setFill];
+      [d fill];
+      [[base colorWithAlphaComponent:0.25] setFill];
+      NSRectFill(NSMakeRect(round(bx), rowsTop, 1, bottom - rowsTop));
+      NSString *gd = [r[@"short"] isKindOfClass:NSString.class] ? r[@"short"] : [r[@"detail"] isKindOfClass:NSString.class] ? r[@"detail"] : @"";
+      DrawText(gd, NSMakeRect(x1 + 8, y + 5, rightW, 14), small, [base colorWithAlphaComponent:0.9], NSTextAlignmentRight);
+      continue;
+    }
     CGFloat kindA = [kind isEqual:@"agent"] ? 0.9 : [kind isEqual:@"model"] ? 0.75 : [kind isEqual:@"tool"] ? 0.6 : 0.5;
     if (err) kindA = 0.9;
     [[base colorWithAlphaComponent:kindA * alpha * (open ? pulse : 1)] setFill];
@@ -269,9 +325,9 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
     // Detail and duration, right-aligned.
     NSString *dur = open ? @"…" : Dur(en - st);
     CGFloat dw = 46;
-    DrawText(dur, NSMakeRect(w - kTPad - dw, y + 3, dw, 14), mono, [NSColor colorWithWhite:1 alpha:0.6 * alpha], NSTextAlignmentRight);
-    NSString *detail = [r[@"detail"] isKindOfClass:NSString.class] ? r[@"detail"] : @"";
-    DrawText(detail, NSMakeRect(x1 + 8, y + 3, rightW - dw - 4, 14), small,
+    DrawText(dur, NSMakeRect(w - kTPad - dw, y + 5, dw, 14), mono, [NSColor colorWithWhite:1 alpha:0.6 * alpha], NSTextAlignmentRight);
+    NSString *detail = [r[@"short"] isKindOfClass:NSString.class] ? r[@"short"] : [r[@"detail"] isKindOfClass:NSString.class] ? r[@"detail"] : @"";
+    DrawText(detail, NSMakeRect(x1 + 8, y + 5, rightW - dw - 4, 14), small,
              err ? [base colorWithAlphaComponent:0.9] : [NSColor colorWithWhite:1 alpha:0.6 * alpha], NSTextAlignmentRight);
   }
 
@@ -323,8 +379,6 @@ static CGFloat TextWidth(NSString *t, NSFont *f) { return [t sizeWithAttributes:
 // carries every panel setting), with suggestion pills above it. Semantic system colors,
 // resolved for the view's own appearance, so it reads in light and dark. 8pt grid; every rail
 // item is 28pt tall and centred on one line.
-
-static const CGFloat kRail = 28;
 
 static NSImage *Symbol(NSString *name, CGFloat size, NSFontWeight w, NSString *desc) {
   NSImage *i = [NSImage imageWithSystemSymbolName:name accessibilityDescription:desc];
@@ -467,6 +521,9 @@ static NSAttributedString *PillTitle(NSString *label, BOOL chevron) {
   CGFloat w = ceil(s.width) + self.padX * 2;
   return NSMakeSize(self.maxWidth > 0 ? MIN(w, self.maxWidth) : w, self.height);
 }
+// The drawn pill is the frame, so layout must size the frame itself: no alignment insets
+// (NSButton adds some around images, which made icon pills taller than the rail).
+- (NSEdgeInsets)alignmentRectInsets { return NSEdgeInsetsZero; }
 - (NSRect)focusRingMaskBounds { return self.bounds; }
 - (void)drawFocusRingMask {
   CGFloat r = self.bounds.size.height / 2;
@@ -490,12 +547,13 @@ static NSAttributedString *PillTitle(NSString *label, BOOL chevron) {
 @property BOOL deep;
 @property(nonatomic) NSMutableArray<NSString *> *attachments;
 @property ComposerCard *card;
-@property NSStackView *attachRow, *rail;
+@property NSStackView *attachRow, *rail, *suggestionRow;
 @property NSScrollView *textScroll;
 @property NSLayoutConstraint *textHeight;
 @property PillButton *attachButton, *micButton, *submitButton;
 @property(copy) NSString *text;
 - (void)setLeading:(NSArray<NSView *> *)leading trailing:(NSArray<NSView *> *)trailing;
+- (void)setSuggestions:(NSArray<NSArray<NSString *> *> *)suggestions;
 - (NSDictionary *)payload;
 - (void)clear;
 - (void)focus;
@@ -507,8 +565,8 @@ static NSAttributedString *PillTitle(NSString *label, BOOL chevron) {
 - (instancetype)init {
   if ((self = [super initWithFrame:NSZeroRect])) {
     self.orientation = NSUserInterfaceLayoutOrientationVertical;
-    self.alignment = NSLayoutAttributeCenterX;
-    self.spacing = 8;
+    self.alignment = NSLayoutAttributeLeading;  // suggestions start at the card's left edge
+    self.spacing = kGap;
     self.attachments = [NSMutableArray array];
     _scope = @"all-web";
     [self build];
@@ -605,28 +663,32 @@ static NSAttributedString *PillTitle(NSString *label, BOOL chevron) {
   // Clicking the card's empty space focuses the prompt.
   [self.card addGestureRecognizer:[[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(focus)]];
 
-  // Suggestions, above the card: fill and focus the prompt (and pick Fix or Talk).
-  NSArray *suggestions = @[ @[ @"Fix the bug on my screen", @"fix" ], @[ @"Explain this repo", @"talk" ], @[ @"Find flaky tests", @"talk" ] ];
-  NSMutableArray *pills = [NSMutableArray array];
+  // Suggestions, above the card: fill and focus the prompt (and pick the mode).
+  self.suggestionRow = [[NSStackView alloc] init];
+  self.suggestionRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+  self.suggestionRow.spacing = kGap;
+  [self setSuggestions:@[ @[ @"Fix the bug on my screen", @"fix" ], @[ @"Explain this repo", @"talk" ], @[ @"Find flaky tests", @"talk" ] ]];
+
+  [self addArrangedSubview:self.suggestionRow];
+  [self addArrangedSubview:self.card];
+  [self.card.widthAnchor constraintEqualToAnchor:self.widthAnchor].active = YES;
+  [self refresh];
+}
+
+// Suggestion pills: { text, mode } pairs.
+- (void)setSuggestions:(NSArray<NSArray<NSString *> *> *)suggestions {
+  for (NSView *v in [self.suggestionRow.arrangedSubviews copy]) [v removeFromSuperview];
   for (NSArray *s in suggestions) {
     PillButton *p = [PillButton pill:s[0] symbol:nil target:self action:@selector(pickSuggestion:)];
     p.font = [NSFont systemFontOfSize:11];
-    p.height = 24;
+    p.height = kSmallPill;
     p.fill = [NSColor.windowBackgroundColor colorWithAlphaComponent:0.55];
     p.stroke = NSColor.separatorColor;
     p.contentTintColor = NSColor.secondaryLabelColor;
     p.identifier = s[1];
     p.accessibilityLabel = [NSString stringWithFormat:@"Suggestion: %@", s[0]];
-    [pills addObject:p];
+    [self.suggestionRow addArrangedSubview:p];
   }
-  NSStackView *sugg = [NSStackView stackViewWithViews:pills];
-  sugg.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-  sugg.spacing = 8;
-
-  [self addArrangedSubview:sugg];
-  [self addArrangedSubview:self.card];
-  [self.card.widthAnchor constraintEqualToAnchor:self.widthAnchor].active = YES;
-  [self refresh];
 }
 
 // Rail: leading items, then Attach, a flexible gap, trailing items, mic and submit.
@@ -769,7 +831,7 @@ static NSAttributedString *PillTitle(NSString *label, BOOL chevron) {
     chip.image = Symbol(@"xmark", 8, NSFontWeightBold, nil);
     chip.imagePosition = NSImageTrailing;
     chip.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
-    chip.height = 24;
+    chip.height = kSmallPill;
     chip.padX = 8;
     chip.fill = NSColor.quaternaryLabelColor;
     chip.stroke = NSColor.separatorColor;
@@ -809,15 +871,26 @@ static NSInteger ScopeIndex(NSString *s) {
   return 0;
 }
 
-@interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
+@interface App : NSObject <NSApplicationDelegate, NSMenuDelegate, NSTextFieldDelegate>
 @property NSStatusItem *item;
 @property FXPanel *panel;
 @property NSTextField *status;
 @property Composer *composer;
 // The panel's settings, all on the composer's rail.
-@property PillButton *repoPill, *agentsPill, *fixPill, *talkPill, *screenToggle, *speakToggle;
+@property PillButton *repoPill, *agentsPill, *fixPill, *talkPill, *watchPill, *screenToggle, *speakToggle;
 @property NSMutableSet<NSString *> *agentsOn;  // ticked agents; only signed-in ones are sent
-@property BOOL talkMode;
+@property(copy) NSString *mode;                // fix, talk or watch
+// Watch mode: the newest fx_watch answer, the cards' last text (to rebuild only on change).
+@property NSDictionary *watchSnap;
+@property NSString *watchSig;
+@property BOOL watchBusy, watchRepoOnly;
+// Help: suggestion cards (kept across refreshes so typing in one is never lost), the person's
+// edits to their messages, and notes such as "allow typing in Freefall".
+@property NSStackView *suggestBox;
+@property NSString *suggestSig;
+@property NSMutableDictionary<NSNumber *, NSString *> *edits, *suggestNotes;
+@property NSMutableDictionary<NSNumber *, NSArray *> *goalAgents;
+@property BOOL snapshotting;  // `--snapshot`: building views for the layout check only
 @property NSStackView *results;
 @property NSScrollView *scroll;
 @property TraceView *traceView;
@@ -851,12 +924,16 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
   gApp = self;
   self.spoken = [NSMutableSet set];
+  self.edits = [NSMutableDictionary dictionary];
+  self.suggestNotes = [NSMutableDictionary dictionary];
+  self.goalAgents = [NSMutableDictionary dictionary];
   self.agentsOn = [NSMutableSet setWithObjects:@"claude", @"codex", @"gemini", nil];
   self.voice = [[AVSpeechSynthesizer alloc] init];
   self.version = -1;
 
   self.item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-  self.item.button.image = [NSImage imageWithSystemSymbolName:@"wand.and.stars" accessibilityDescription:@"Fix This"];
+  self.item.button.image = [NSImage imageWithSystemSymbolName:@"circle.dashed" accessibilityDescription:@"Halo"];
+  self.item.button.toolTip = @"Halo";
   self.item.button.target = self;
   self.item.button.action = @selector(togglePanel);
 
@@ -866,6 +943,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
   [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(poll) userInfo:nil repeats:YES];
   [NSTimer scheduledTimerWithTimeInterval:30 target:self selector:@selector(recheckSignIn) userInfo:nil repeats:YES];
   [NSTimer scheduledTimerWithTimeInterval:0.2 target:self selector:@selector(pollTrace) userInfo:nil repeats:YES];
+  [NSTimer scheduledTimerWithTimeInterval:1.0 target:self selector:@selector(pollWatch) userInfo:nil repeats:YES];
 
   // ⌥Space: show the panel and listen; press again to send.
   EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
@@ -890,7 +968,7 @@ static OSStatus HotKeyHandler(EventHandlerCallRef next, EventRef ev, void *data)
   }
   self.composer.text = text;
   self.screenToggle.on = NO;
-  [self setTalk:NO];
+  [self switchMode:@"fix"];
   [self send];
 }
 
@@ -910,31 +988,61 @@ static NSTextField *Label(NSString *s, CGFloat size, NSFontWeight w, CGFloat alp
   return t;
 }
 
+// One line of text that never wraps; if the panel is ever too narrow it ends in "…" and the
+// tooltip has all of it.
+static NSTextField *Line(NSString *s, CGFloat size, NSFontWeight w, CGFloat alpha) {
+  NSTextField *t = [NSTextField labelWithString:s ?: @""];
+  t.font = [NSFont systemFontOfSize:size weight:w];
+  t.textColor = [NSColor colorWithWhite:1 alpha:alpha];
+  t.lineBreakMode = NSLineBreakByTruncatingTail;
+  t.toolTip = s;
+  [t setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+  return t;
+}
+
 static NSView *Card(NSArray<NSView *> *views, CGFloat spacing) {
   NSStackView *s = [NSStackView stackViewWithViews:views];
   s.orientation = NSUserInterfaceLayoutOrientationVertical;
   s.alignment = NSLayoutAttributeLeading;
   s.spacing = spacing;
-  s.edgeInsets = NSEdgeInsetsMake(12, 14, 12, 14);
-  s.wantsLayer = YES;
-  s.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.55].CGColor;
-  s.layer.cornerRadius = 14;
-  s.layer.borderWidth = 1;
-  s.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.12].CGColor;
+  s.edgeInsets = NSEdgeInsetsMake(kInset, kInset, kInset, kInset);
+  StyleCard(s);
   // Wrapping text and stacked rows fill the card's width (less its insets), so nothing runs
   // past the right edge.
   for (NSView *v in views)
     if ([v isKindOfClass:NSTextField.class] || ([v isKindOfClass:NSStackView.class] && ((NSStackView *)v).orientation == NSUserInterfaceLayoutOrientationVertical))
-      [v.widthAnchor constraintEqualToAnchor:s.widthAnchor constant:-28].active = YES;
+      [v.widthAnchor constraintEqualToAnchor:s.widthAnchor constant:-2 * kInset].active = YES;
   return s;
 }
 
 static NSStackView *Row(NSArray<NSView *> *views) {
   NSStackView *s = [NSStackView stackViewWithViews:views];
   s.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-  s.spacing = 8;
+  s.spacing = kGap;
   s.alignment = NSLayoutAttributeCenterY;
   return s;
+}
+
+// A small pill button (24pt) for actions inside cards and the header.
+static PillButton *SmallPill(NSString *title, NSString *symbol, id target, SEL action) {
+  PillButton *p = [PillButton pill:title symbol:symbol target:target action:action];
+  p.height = kSmallPill;
+  p.padX = 10;
+  p.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+  p.fill = NSColor.quaternaryLabelColor;
+  p.stroke = NSColor.separatorColor;
+  p.contentTintColor = NSColor.labelColor;
+  [p.heightAnchor constraintEqualToConstant:kSmallPill].active = YES;
+  [p setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [p setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+  return p;
+}
+
+static NSView *FlexSpace(void) {
+  NSView *v = [[NSView alloc] init];
+  [v setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  [v setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+  return v;
 }
 
 - (NSButton *)button:(NSString *)title action:(SEL)sel {
@@ -950,7 +1058,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   p.fill = NSColor.quaternaryLabelColor;
   p.stroke = NSColor.separatorColor;
   p.maxWidth = w;
-  p.padX = 8;
+  p.padX = 10;
   [p setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
   return p;
 }
@@ -980,35 +1088,37 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   self.panel.minSize = NSMakeSize(576, 520);
 
   GradientView *bg = [[GradientView alloc] initWithFrame:frame];
-  bg.layer.cornerRadius = 20;
+  bg.layer.cornerRadius = kPanelRadius;
   bg.layer.masksToBounds = YES;
   self.panel.contentView = bg;
 
   // Header
-  NSTextField *title = Label(@"Fix This", 20, NSFontWeightBold, 1);
+  NSTextField *title = Label(@"Halo", 20, NSFontWeightBold, 1);
   title.selectable = NO;
   NSTextField *hint = Label(@"⌥Space to talk", 11, NSFontWeightRegular, 0.6);
   hint.selectable = NO;
-  NSButton *close = [self button:@"Hide" action:@selector(hidePanel)];
-  NSView *spacer = [[NSView alloc] init];
-  [spacer setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
-  NSStackView *header = Row(@[ title, hint, spacer, close ]);
+  PillButton *close = SmallPill(@"Hide", nil, self, @selector(hidePanel));
+  close.accessibilityLabel = @"Hide panel";
+  NSStackView *header = Row(@[ title, hint, FlexSpace(), close ]);
+  header.alignment = NSLayoutAttributeFirstBaseline;
+  [header.heightAnchor constraintEqualToConstant:kRail].active = YES;
 
   // The composer, with every setting on its rail:
-  //   repo ⌄ · agents ⌄ (agents, Gemini model, scope, Deep) · Attach … Fix|Talk · screen · speak · mic · →
+  //   repo ⌄ · agents ⌄ (agents, Gemini model, scope, Deep) · Attach … Fix|Talk|Watch · screen · speak · mic · →
   self.composer = [[Composer alloc] init];
   self.composer.translatesAutoresizingMaskIntoConstraints = NO;
   __weak App *weakApp = self;
   self.composer.onSubmit = ^{ [weakApp send]; };
   self.composer.onMic = ^{ [weakApp toggleListening]; };
-  self.composer.onSuggestion = ^(NSString *mode) { [weakApp setTalk:[mode isEqual:@"talk"]]; };
+  self.composer.onSuggestion = ^(NSString *mode) { [weakApp switchMode:mode]; };
 
-  self.repoPill = [self menuPill:@"folder" action:@selector(openRepoMenu) maxWidth:136];
-  self.agentsPill = [self menuPill:@"globe" action:@selector(openAgentsMenu) maxWidth:136];
+  self.repoPill = [self menuPill:@"folder" action:@selector(openRepoMenu) maxWidth:128];
+  self.agentsPill = [self menuPill:@"globe" action:@selector(openAgentsMenu) maxWidth:128];
 
   self.fixPill = [PillButton pill:@"Fix" symbol:nil target:self action:@selector(pickFix)];
   self.talkPill = [PillButton pill:@"Talk" symbol:nil target:self action:@selector(pickTalk)];
-  for (PillButton *p in @[ self.fixPill, self.talkPill ]) {
+  self.watchPill = [PillButton pill:@"Watch" symbol:nil target:self action:@selector(pickWatch)];
+  for (PillButton *p in @[ self.fixPill, self.talkPill, self.watchPill ]) {
     p.radio = YES;
     p.height = kRail - 4;
     p.padX = 8;
@@ -1017,7 +1127,9 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   self.fixPill.toolTip = @"Fix: each agent fixes it on its own branch";
   self.talkPill.accessibilityLabel = @"Talk mode";
   self.talkPill.toolTip = @"Talk: ask the agents, they answer out loud";
-  NSStackView *modeSeg = [NSStackView stackViewWithViews:@[ self.fixPill, self.talkPill ]];
+  self.watchPill.accessibilityLabel = @"Watch mode";
+  self.watchPill.toolTip = @"Watch: follow your own Claude Code, Codex and Gemini sessions, with stats and goals";
+  NSStackView *modeSeg = [NSStackView stackViewWithViews:@[ self.fixPill, self.talkPill, self.watchPill ]];
   modeSeg.spacing = 0;
   modeSeg.edgeInsets = NSEdgeInsetsMake(2, 2, 2, 2);
   modeSeg.wantsLayer = YES;
@@ -1035,7 +1147,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
                                action:@selector(toggleSpeak)];
   [self.composer setLeading:@[ self.repoPill, self.agentsPill ]
                    trailing:@[ modeSeg, self.screenToggle, self.speakToggle ]];
-  [self setTalk:NO];
+  [self switchMode:@"fix"];
 
   self.status = Label(@"", 11, NSFontWeightRegular, 0.8);
   self.status.hidden = YES;
@@ -1044,7 +1156,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   self.results = [[NSStackView alloc] init];
   self.results.orientation = NSUserInterfaceLayoutOrientationVertical;
   self.results.alignment = NSLayoutAttributeLeading;
-  self.results.spacing = 8;
+  self.results.spacing = kGap;
   self.results.translatesAutoresizingMaskIntoConstraints = NO;
   FlippedView *doc = [[FlippedView alloc] init];
   doc.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1065,7 +1177,9 @@ static NSStackView *Row(NSArray<NSView *> *views) {
     [self.results.bottomAnchor constraintEqualToAnchor:doc.bottomAnchor],
   ]];
 
-  // Trace timeline: hidden until Codex, Claude and Gemini are all running on one fix.
+  // Trace timeline: hidden until Codex, Claude and Gemini are all running on one fix (or, in
+  // Watch, while any watched agent is active). The timeline fills the card's width and draws
+  // its own 16pt inset; the detail line below is inset 16 too.
   self.traceView = [[TraceView alloc] initWithFrame:NSMakeRect(0, 0, 400, 100)];
   self.traceScroll = [[NSScrollView alloc] init];
   self.traceScroll.drawsBackground = NO;
@@ -1076,20 +1190,17 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   self.traceHeight = [self.traceScroll.heightAnchor constraintEqualToConstant:120];
   self.traceHeight.active = YES;
   self.traceDetail = Label(@"Click a span for its detail.", 10, NSFontWeightRegular, 0.6);
+  self.traceDetail.selectable = NO;
   self.traceDetail.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightRegular];
   self.traceView.onSelect = ^(NSDictionary *sp) { [weakApp showSpan:sp]; };
   self.traceCard = [NSStackView stackViewWithViews:@[ self.traceScroll, self.traceDetail ]];
   self.traceCard.orientation = NSUserInterfaceLayoutOrientationVertical;
-  self.traceCard.alignment = NSLayoutAttributeLeading;
-  self.traceCard.spacing = 4;
-  self.traceCard.edgeInsets = NSEdgeInsetsMake(4, 4, 8, 14);
-  self.traceCard.wantsLayer = YES;
-  self.traceCard.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.08].CGColor;
-  self.traceCard.layer.cornerRadius = 14;
-  self.traceCard.layer.borderWidth = 0.5;
-  self.traceCard.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.18].CGColor;
-  [self.traceScroll.widthAnchor constraintEqualToAnchor:self.traceCard.widthAnchor constant:-8].active = YES;
-  [self.traceDetail.widthAnchor constraintEqualToAnchor:self.traceCard.widthAnchor constant:-24].active = YES;
+  self.traceCard.alignment = NSLayoutAttributeCenterX;
+  self.traceCard.spacing = kGap;
+  self.traceCard.edgeInsets = NSEdgeInsetsMake(0, 0, kInset - 4, 0);
+  StyleCard(self.traceCard);
+  [self.traceScroll.widthAnchor constraintEqualToAnchor:self.traceCard.widthAnchor constant:-2].active = YES;
+  [self.traceDetail.widthAnchor constraintEqualToAnchor:self.traceCard.widthAnchor constant:-2 * kInset].active = YES;
   self.traceCard.hidden = YES;
 
   // Top to bottom: header, results (they take the free height), trace, status, then the
@@ -1097,22 +1208,22 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   NSStackView *main = [NSStackView stackViewWithViews:@[ header, self.scroll, self.traceCard, self.status, self.composer ]];
   main.orientation = NSUserInterfaceLayoutOrientationVertical;
   main.alignment = NSLayoutAttributeLeading;
-  main.spacing = 8;
+  main.spacing = kGap;
   main.detachesHiddenViews = YES;
-  main.edgeInsets = NSEdgeInsetsMake(16, 16, 16, 16);
+  main.edgeInsets = NSEdgeInsetsMake(kMargin, kMargin, kMargin, kMargin);
   main.translatesAutoresizingMaskIntoConstraints = NO;
-  [main setCustomSpacing:16 afterView:header];
+  [main setCustomSpacing:2 * kGap afterView:header];
   [bg addSubview:main];
   [NSLayoutConstraint activateConstraints:@[
     [main.leadingAnchor constraintEqualToAnchor:bg.leadingAnchor],
     [main.trailingAnchor constraintEqualToAnchor:bg.trailingAnchor],
     [main.topAnchor constraintEqualToAnchor:bg.topAnchor],
     [main.bottomAnchor constraintEqualToAnchor:bg.bottomAnchor],
-    [header.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-32],
-    [self.composer.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-32],
-    [self.traceCard.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-32],
-    [self.scroll.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-32],
-    [self.status.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-48],
+    [header.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-2 * kMargin],
+    [self.composer.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-2 * kMargin],
+    [self.traceCard.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-2 * kMargin],
+    [self.scroll.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-2 * kMargin],
+    [self.status.widthAnchor constraintEqualToAnchor:main.widthAnchor constant:-2 * kMargin],
   ]];
   [self.scroll setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
   [self.scroll setContentCompressionResistancePriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
@@ -1141,6 +1252,14 @@ static NSStackView *Row(NSArray<NSView *> *views) {
 - (NSString *)repoPath { return [self.snap[@"repo"] isKindOfClass:NSString.class] ? self.snap[@"repo"] : nil; }
 - (NSString *)repoBranch { return [self.snap[@"branch"] isKindOfClass:NSString.class] ? self.snap[@"branch"] : nil; }
 
+// Watch: the ticked agents, signed in or not (their logs are read either way).
+- (NSArray<NSString *> *)watchedAgents {
+  NSMutableArray *a = [NSMutableArray array];
+  for (int i = 0; i < 3; i++)
+    if ([self.agentsOn containsObject:kAgents[i]]) [a addObject:kAgents[i]];
+  return a;
+}
+
 // Agents that are ticked and signed in: the ones a request goes to.
 - (NSArray<NSString *> *)activeAgents {
   NSMutableArray *a = [NSMutableArray array];
@@ -1151,12 +1270,26 @@ static NSStackView *Row(NSArray<NSView *> *views) {
 
 - (void)updateRail {
   NSString *repo = [self repoPath], *branch = [self repoBranch];
-  NSString *repoText = repo ? [NSString stringWithFormat:@"%@ · %@", repo.lastPathComponent, branch ?: @"?"] : @"Choose repo";
+  NSString *repoText = repo ? repo.lastPathComponent : @"Choose repo";
   self.repoPill.attributedTitle = PillTitle(repoText, YES);
   self.repoPill.accessibilityLabel = repo ? [NSString stringWithFormat:@"Repo: %@, branch %@", repo.lastPathComponent, branch ?: @"unknown"] : @"Choose repo";
-  self.repoPill.toolTip = repo ? [repo stringByAbbreviatingWithTildeInPath] : @"Pick the git repo the agents work on";
+  self.repoPill.toolTip = repo ? [NSString stringWithFormat:@"%@ (%@)", [repo stringByAbbreviatingWithTildeInPath], branch ?: @"?"] : @"Pick the git repo the agents work on";
   [self.repoPill invalidateIntrinsicContentSize];
 
+  if ([self.mode isEqual:@"watch"]) {
+    NSArray *on = [self watchedAgents];
+    NSString *who = on.count == 3 ? @"All agents" : on.count == 1 ? AgentLabel(on[0]) : [NSString stringWithFormat:@"%lu agents", (unsigned long)on.count];
+    self.agentsPill.attributedTitle = PillTitle(who, YES);
+    self.agentsPill.image = Symbol(@"eye", 12, NSFontWeightMedium, nil);
+    self.agentsPill.contentTintColor = NSColor.secondaryLabelColor;
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSString *a in on) [names addObject:AgentLabel(a)];
+    NSString *desc = [NSString stringWithFormat:@"Goals go to: %@", names.count ? [names componentsJoinedByString:@", "] : @"no agent"];
+    self.agentsPill.accessibilityLabel = desc;
+    self.agentsPill.toolTip = desc;
+    [self.agentsPill invalidateIntrinsicContentSize];
+    return;
+  }
   NSArray *active = [self activeAgents];
   NSString *who = active.count == 1 ? AgentLabel(active[0]) : [NSString stringWithFormat:@"%lu agents", (unsigned long)active.count];
   NSInteger si = ScopeIndex(self.composer.scope);
@@ -1192,15 +1325,39 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   br.enabled = NO;
   [m addItem:br];
   [m addItem:NSMenuItem.separatorItem];
+  NSMenuItem *only = [[NSMenuItem alloc] initWithTitle:@"Watch only this repo" action:@selector(toggleWatchRepoOnly) keyEquivalent:@""];
+  only.target = self;
+  only.toolTip = @"In Watch, follow only agent sessions working in this folder";
+  only.state = self.watchRepoOnly ? NSControlStateValueOn : NSControlStateValueOff;
+  [m addItem:only];
   NSMenuItem *ch = [[NSMenuItem alloc] initWithTitle:@"Change…" action:@selector(chooseRepo) keyEquivalent:@""];
   ch.target = self;
   [m addItem:ch];
   [self popUp:m under:self.repoPill];
 }
 
+- (void)toggleWatchRepoOnly {
+  self.watchRepoOnly = !self.watchRepoOnly;
+  self.watchSig = nil;
+  [self pollWatch];
+}
+
 - (void)openAgentsMenu {
   NSMenu *m = [[NSMenu alloc] initWithTitle:@"Agents"];
   m.autoenablesItems = NO;
+  if ([self.mode isEqual:@"watch"]) {
+    // Watch: which agents a goal is for. Every agent's logs are read, signed in or not.
+    [m addItem:[NSMenuItem sectionHeaderWithTitle:@"Goals go to"]];
+    for (int i = 0; i < 3; i++) {
+      NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:AgentLabel(kAgents[i]) action:@selector(toggleAgent:) keyEquivalent:@""];
+      it.target = self;
+      it.representedObject = kAgents[i];
+      it.state = [self.agentsOn containsObject:kAgents[i]] ? NSControlStateValueOn : NSControlStateValueOff;
+      [m addItem:it];
+    }
+    [self popUp:m under:self.agentsPill];
+    return;
+  }
   [m addItem:[NSMenuItem sectionHeaderWithTitle:@"Agents"]];
   NSDictionary *signIn = self.snap[@"sign_in"];
   for (int i = 0; i < 3; i++) {
@@ -1277,16 +1434,45 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   [self poll];
 }
 
-- (void)setTalk:(BOOL)talk {
-  self.talkMode = talk;
-  self.fixPill.on = !talk;
-  self.talkPill.on = talk;
-  self.composer.textView.accessibilityHelp = talk ? @"Ask the agents anything about your project. Return sends, Shift-Return adds a line."
+- (void)switchMode:(NSString *)mode {
+  if (![@[ @"fix", @"talk", @"watch" ] containsObject:mode]) mode = @"fix";
+  BOOL was = [self.mode isEqual:@"watch"], watch = [mode isEqual:@"watch"];
+  self.mode = mode;
+  self.fixPill.on = [mode isEqual:@"fix"];
+  self.talkPill.on = [mode isEqual:@"talk"];
+  self.watchPill.on = watch;
+  // Showing the screen and speaking replies are for Fix and Talk.
+  self.screenToggle.hidden = watch;
+  self.speakToggle.hidden = watch;
+  ComposerTextView *tv = self.composer.textView;
+  if (watch) {
+    tv.placeholder = @"What should I watch for, or tell the agents?";
+    tv.accessibilityHelp = @"Set a goal for the agents you are watching, like \"don't touch package.json\". Return adds it, Shift-Return adds a line.";
+    [self.composer setSuggestions:@[ @[ @"Don't touch package.json", @"watch" ], @[ @"Use pnpm, not npm", @"watch" ], @[ @"Keep the tests passing", @"watch" ] ]];
+  } else {
+    tv.placeholder = [mode isEqual:@"talk"] ? @"Ask the agents anything..." : @"Describe the bug to fix...";
+    tv.accessibilityHelp = [mode isEqual:@"talk"] ? @"Ask the agents anything about your project. Return sends, Shift-Return adds a line."
                                                   : @"Describe the bug to fix. Return sends, Shift-Return adds a line.";
+    [self.composer setSuggestions:@[ @[ @"Fix the bug on my screen", @"fix" ], @[ @"Explain this repo", @"talk" ], @[ @"Find flaky tests", @"talk" ] ]];
+  }
+  tv.needsDisplay = YES;
+  if (!self.panel) return;
+  [self updateRail];
+  if (was != watch) {
+    // The timeline shows the other mode's data now.
+    self.traceCard.hidden = YES;
+    self.traceView.trace = @{};
+    self.watchSig = nil;
+    self.suggestSig = nil;
+    [self.suggestBox removeFromSuperview];
+    [self render];
+    if (watch) [self pollWatch];
+  }
 }
 
-- (void)pickFix { [self setTalk:NO]; }
-- (void)pickTalk { [self setTalk:YES]; }
+- (void)pickFix { [self switchMode:@"fix"]; }
+- (void)pickTalk { [self switchMode:@"talk"]; }
+- (void)pickWatch { [self switchMode:@"watch"]; }
 - (void)toggleScreen { self.screenToggle.on = !self.screenToggle.on; }
 - (void)toggleSpeak {
   self.speakToggle.on = !self.speakToggle.on;
@@ -1335,8 +1521,9 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   NSDictionary *payload = [self.composer payload];
   NSString *text = payload[@"query"];
   if (!text.length) return;
+  if ([self.mode isEqual:@"watch"]) { [self addGoal:text]; return; }
 
-  NSString *mode = self.talkMode ? @"talk" : @"fix";
+  NSString *mode = self.mode;
   NSMutableArray *agents = [[self activeAgents] mutableCopy];
 
   // "Claude, why is…" or "ask Gemini …" talks to that agent alone.
@@ -1419,12 +1606,12 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus st) {
     dispatch_async(dispatch_get_main_queue(), ^{
       if (st != SFSpeechRecognizerAuthorizationStatusAuthorized) {
-        [self setStatusText:@"Allow Speech Recognition for Fix This in System Settings > Privacy & Security."];
+        [self setStatusText:@"Allow Speech Recognition for Halo in System Settings > Privacy & Security."];
         return;
       }
       [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {
         dispatch_async(dispatch_get_main_queue(), ^{
-          if (!ok) { [self setStatusText:@"Allow the microphone for Fix This in System Settings > Privacy & Security."]; return; }
+          if (!ok) { [self setStatusText:@"Allow the microphone for Halo in System Settings > Privacy & Security."]; return; }
           [self beginRecognition];
         });
       }];
@@ -1470,7 +1657,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
 }
 
 - (void)speak:(NSString *)text force:(BOOL)force {
-  if (!text.length || (!force && !self.speakToggle.on) || self.listening) return;
+  if (!text.length || (!force && !self.speakToggle.on) || self.listening || self.snapshotting) return;
   AVSpeechUtterance *u = [AVSpeechUtterance speechUtteranceWithString:text];
   [self.voice speakUtterance:u];
 }
@@ -1478,8 +1665,12 @@ static NSStackView *Row(NSArray<NSView *> *views) {
 #pragma mark Trace
 
 - (void)pollTrace {
+  if ([self.mode isEqual:@"watch"]) return;
   NSDictionary *t = Core(fx_trace());
-  BOOL show = [t[@"all_three_started"] boolValue] && [t[@"spans"] count] > 0;
+  [self showTrace:t when:[t[@"all_three_started"] boolValue] && [t[@"spans"] count] > 0];
+}
+
+- (void)showTrace:(NSDictionary *)t when:(BOOL)show {
   if (show != !self.traceCard.hidden) {
     self.traceCard.hidden = !show;
     if (show && !self.traceShown) {
@@ -1502,7 +1693,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   CGFloat h = self.traceView.contentHeight;
   CGFloat w = self.traceScroll.contentSize.width;
   [self.traceView setFrameSize:NSMakeSize(w, h)];
-  self.traceHeight.constant = MIN(h, 320);
+  self.traceHeight.constant = MIN(h, [self.mode isEqual:@"watch"] ? 264 : 320);
   self.traceView.needsDisplay = YES;
   if (newRun) [self.traceView scrollPoint:NSZeroPoint];  // header first
   NSDictionary *sel = [self.traceView selectedSpan];
@@ -1510,13 +1701,489 @@ static NSStackView *Row(NSArray<NSView *> *views) {
 }
 
 - (void)showSpan:(NSDictionary *)sp {
-  if (!sp) { self.traceDetail.stringValue = @"Click a span for its detail."; return; }
+  if (!sp) {
+    self.traceDetail.stringValue = [self.traceView watching] ? @"Click a step for its detail. = another agent did the same, ≠ only this agent did."
+                                                             : @"Click a span for its detail.";
+    return;
+  }
   BOOL open = ![sp[@"end_ms"] isKindOfClass:NSNumber.class];
   double st = [sp[@"start_ms"] doubleValue], en = open ? [self.traceView.trace[@"now_ms"] doubleValue] : [sp[@"end_ms"] doubleValue];
   NSString *detail = [sp[@"detail"] isKindOfClass:NSString.class] ? sp[@"detail"] : @"";
   self.traceDetail.stringValue = [NSString stringWithFormat:@"%@  ·  %@  ·  %@  ·  +%@ → %@  (%@)%@%@", sp[@"label"], sp[@"kind"],
                                                             open ? @"running" : sp[@"status"], Dur(st), open ? @"now" : Dur(en), Dur(en - st),
                                                             detail.length ? @"\n" : @"", detail];
+}
+
+#pragma mark Watch
+
+static NSString *Count(id n) {
+  double v = [n doubleValue];
+  if (v >= 1e6) return [NSString stringWithFormat:@"%.1fM", v / 1e6];
+  if (v >= 1e3) return [NSString stringWithFormat:@"%.1fk", v / 1e3];
+  return [NSString stringWithFormat:@"%.0f", v];
+}
+
+static NSString *Ago(id secs) {
+  long s = [secs longValue];
+  if (s < 60) return @"<1m ago";
+  if (s < 3600) return [NSString stringWithFormat:@"%ldm ago", s / 60];
+  return [NSString stringWithFormat:@"%ldh ago", s / 3600];
+}
+
+static NSString *Names(NSArray *paths) {
+  NSMutableArray *n = [NSMutableArray array];
+  for (NSString *p in paths) [n addObject:p.lastPathComponent];
+  return [n componentsJoinedByString:@", "];
+}
+
+// Read the agents' logs off the main thread, once a second while Watch is showing.
+- (void)pollWatch {
+  if (![self.mode isEqual:@"watch"] || self.watchBusy || self.snapshotting || !self.panel.isVisible) return;
+  self.watchBusy = YES;
+  NSString *repo = self.watchRepoOnly ? ([self repoPath] ?: @"") : @"";
+  NSString *front = [self frontAppJSON];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    // The core checks the screen only every few seconds, and only for an agent's window.
+    if (front) fx_free(fx_watch_screen(front.UTF8String));
+    NSDictionary *w = Core(fx_watch(repo.fileSystemRepresentation));
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self.watchBusy = NO;
+      if ([self.mode isEqual:@"watch"]) [self applyWatch:w];
+    });
+  });
+}
+
+// The app in front (not Halo itself) and its front window's title, when macOS shares it.
+- (NSString *)frontAppJSON {
+  NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (!app || [app isEqual:NSRunningApplication.currentApplication]) return nil;
+  NSString *title = @"";
+  CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+  for (NSDictionary *win in (__bridge NSArray *)list) {
+    if ([win[(id)kCGWindowOwnerPID] intValue] == app.processIdentifier && [win[(id)kCGWindowLayer] intValue] == 0) {
+      title = [win[(id)kCGWindowName] isKindOfClass:NSString.class] ? win[(id)kCGWindowName] : @"";
+      break;
+    }
+  }
+  if (list) CFRelease(list);
+  NSDictionary *d = @{@"bundle" : app.bundleIdentifier ?: @"", @"name" : app.localizedName ?: @"", @"title" : title};
+  return [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:d options:0 error:nil] encoding:NSUTF8StringEncoding];
+}
+
+- (void)applyWatch:(NSDictionary *)w {
+  if (![w isKindOfClass:NSDictionary.class]) return;
+  self.watchSnap = w;
+  [self renderWatch];
+  BOOL active = NO;
+  for (NSDictionary *a in w[@"agents"]) active |= [a[@"active"] boolValue];
+  NSDictionary *t = w[@"trace"];
+  [self showTrace:t when:active && [t[@"spans"] count] > 0];
+}
+
+// Watch's cards: goals (with Copy and Remove), then one stats row per agent. Rebuilt only when
+// their text changes, so a click is never lost to a refresh.
+- (void)renderWatch {
+  NSDictionary *w = self.watchSnap;
+  NSArray *goals = w[@"goals"] ?: @[], *agents = w[@"agents"] ?: @[];
+
+  NSMutableArray *sig = [NSMutableArray array];
+  NSMutableArray<NSArray *> *agentLines = [NSMutableArray array];
+  for (NSDictionary *a in agents) {
+    NSString *state = a[@"state"];
+    NSString *stuck = [a[@"stuck"] isKindOfClass:NSString.class] ? a[@"stuck"] : nil;
+    NSString *head = stuck ? [NSString stringWithFormat:@"%@ · stuck: %@", state, stuck] : state;
+    // One line of numbers: tokens, cost (Claude's log has it), tests, errors, last activity.
+    long tp = [a[@"tests_pass"] longValue], tf = [a[@"tests_fail"] longValue];
+    NSMutableString *tok = [NSMutableString stringWithFormat:@"%@ in · %@ out", Count(a[@"tokens_in"]), Count(a[@"tokens_out"])];
+    if ([a[@"cost_usd"] isKindOfClass:NSNumber.class]) [tok appendFormat:@" · $%.2f", [a[@"cost_usd"] doubleValue]];
+    [tok appendString:tp + tf ? [NSString stringWithFormat:@" · tests %ld/%ld", tp, tp + tf] : @" · no tests"];
+    [tok appendFormat:@" · %@ %@ · %@", a[@"errors"], [a[@"errors"] longValue] == 1 ? @"error" : @"errors", Ago(a[@"last_event_ago_s"])];
+    NSString *work = [NSString stringWithFormat:@"%@ in, %@ out, %@ cached tokens · %@ commands", a[@"tokens_in"], a[@"tokens_out"], a[@"tokens_cached"], a[@"commands"]];
+    NSArray *shared = a[@"files_shared"], *only = a[@"files_only"];
+    NSString *files = @"No files edited";
+    if (shared.count || only.count) {
+      NSMutableArray *parts = [NSMutableArray array];
+      if (only.count) [parts addObject:[NSString stringWithFormat:@"Only this agent: %@", Names(only)]];
+      if (shared.count) [parts addObject:[NSString stringWithFormat:@"Shared: %@", Names(shared)]];
+      files = [parts componentsJoinedByString:@" · "];
+    }
+    long sent = [a[@"sent"] longValue], dismissed = [a[@"dismissed"] longValue];
+    if (sent || dismissed) [tok appendFormat:@" · %ld sent · %ld dismissed", sent, dismissed];
+    if ([a[@"agent"] isEqual:@"claude-app"]) {
+      // No log: only what the screen showed.
+      tok = [NSMutableString stringWithFormat:@"seen on screen only · %@", Ago(a[@"last_event_ago_s"])];
+      if (sent || dismissed) [tok appendFormat:@" · %ld sent · %ld dismissed", sent, dismissed];
+      files = @"No log to read: the desktop app keeps none";
+    }
+    NSString *model = [a[@"model"] isKindOfClass:NSString.class] ? a[@"model"] : @"";
+    NSArray *lines = @[ a[@"agent"], head, tok, work, files, @(stuck != nil), model ];
+    [agentLines addObject:lines];
+    [sig addObject:lines];
+  }
+  [sig addObject:goals];
+  NSString *screenNote = [w[@"screen"][@"note"] isKindOfClass:NSString.class] ? w[@"screen"][@"note"] : nil;
+  [sig addObject:screenNote ?: @""];
+  [self renderSuggestions:w[@"suggestions"] ?: @[]];
+  NSString *signature = [sig description];
+  if ([signature isEqual:self.watchSig]) return;
+  self.watchSig = signature;
+
+  for (NSView *v in [self.results.arrangedSubviews copy])
+    if (v != self.suggestBox) [v removeFromSuperview];
+
+  // Goals.
+  NSMutableArray *gv = [NSMutableArray array];
+  NSTextField *gTitle = Label(@"GOALS", 10, NSFontWeightSemibold, 0.55);
+  gTitle.selectable = NO;
+  [gv addObject:gTitle];
+  if (!goals.count) {
+    [gv addObject:Label(@"Type what to watch for below, like \"don't touch package.json\" or \"use pnpm\". I mark a goal on the timeline and flag any step that breaks it.", 12, NSFontWeightRegular, 0.8)];
+  }
+  for (NSDictionary *g in goals) {
+    NSArray *to = g[@"agents"];
+    NSMutableArray *names = [NSMutableArray array];
+    for (NSString *a in to) [names addObject:AgentLabel(a)];
+    NSArray *hits = g[@"violations"];
+    BOOL checkable = [g[@"checkable"] boolValue];
+    NSTextField *text = Label(g[@"text"], 13, NSFontWeightSemibold, 1);
+    if (hits.count) text.textColor = Hex(0xFF8A80, 1);
+    NSString *meta = [NSString stringWithFormat:@"For %@ · %@", names.count ? [names componentsJoinedByString:@", "] : @"all agents",
+                                                hits.count ? [NSString stringWithFormat:@"broken %lu×", (unsigned long)hits.count]
+                                                : checkable ? @"checking the logs" : @"not checkable from logs; shown on the timeline"];
+    NSTextField *metaL = Line(meta, 11, NSFontWeightRegular, 0.6);
+    PillButton *send = SmallPill(@"Send", @"paperplane", self, @selector(sendGoal:));
+    send.tag = [g[@"id"] integerValue];
+    send.toolTip = @"Type it into the agent's window through Freefall, then press Return";
+    self.goalAgents[@(send.tag)] = @[ g[@"text"], to ?: @[] ];
+    PillButton *copy = SmallPill(@"Copy", @"doc.on.doc", self, @selector(copyGoal:));
+    copy.toolTip = @"Copy it to paste into the agent";
+    copy.identifier = g[@"text"];
+    PillButton *rm = SmallPill(nil, @"xmark", self, @selector(removeGoal:));
+    rm.tag = [g[@"id"] integerValue];
+    rm.accessibilityLabel = [NSString stringWithFormat:@"Remove goal: %@", g[@"text"]];
+    rm.toolTip = @"Remove this goal";
+    NSStackView *row = Row(@[ metaL, FlexSpace(), send, copy, rm ]);
+    NSMutableArray *items = [NSMutableArray arrayWithObjects:text, row, nil];
+    // One line per agent and step: "Codex broke it 3×: npm test (latest 2m ago)".
+    NSMutableArray *keys = [NSMutableArray array];
+    NSMutableDictionary *n = [NSMutableDictionary dictionary], *latest = [NSMutableDictionary dictionary];
+    for (NSDictionary *h in hits) {
+      NSString *k = [NSString stringWithFormat:@"%@\t%@", h[@"agent"], h[@"step"]];
+      if (!n[k]) [keys addObject:k];
+      n[k] = @([n[k] intValue] + 1);
+      if (!latest[k] || [h[@"ago_s"] longValue] < [latest[k] longValue]) latest[k] = h[@"ago_s"];
+    }
+    for (NSString *k in keys) {
+      NSArray *p = [k componentsSeparatedByString:@"\t"];
+      int c = [n[k] intValue];
+      NSString *t = [NSString stringWithFormat:@"%@ broke it%@: %@ (%@%@)", AgentLabel(p[0]), c > 1 ? [NSString stringWithFormat:@" %d×", c] : @"", p[1],
+                                               c > 1 ? @"latest " : @"", Ago(latest[k])];
+      NSTextField *hl = Label(t, 11, NSFontWeightRegular, 1);
+      hl.textColor = Hex(0xFF8A80, 1);
+      [items addObject:hl];
+    }
+    NSStackView *goal = [NSStackView stackViewWithViews:items];
+    goal.orientation = NSUserInterfaceLayoutOrientationVertical;
+    goal.alignment = NSLayoutAttributeLeading;
+    goal.spacing = 4;
+    for (NSView *v in items) [v.widthAnchor constraintEqualToAnchor:goal.widthAnchor].active = YES;
+    [gv addObject:goal];
+  }
+  NSView *gCard = Card(gv, kGap);
+  [self.results addArrangedSubview:gCard];
+  [gCard.widthAnchor constraintEqualToAnchor:self.results.widthAnchor].active = YES;
+
+  // Agents: a name column, then state, tokens, work and files, all on one left edge.
+  NSMutableArray *av = [NSMutableArray array];
+  NSTextField *aTitle = Label(self.watchRepoOnly && [self repoPath] ? [NSString stringWithFormat:@"AGENTS IN %@", [self repoPath].lastPathComponent.uppercaseString]
+                                                                    : @"AGENTS · FROM THEIR SESSION LOGS, READ-ONLY", 10, NSFontWeightSemibold, 0.55);
+  aTitle.selectable = NO;
+  [av addObject:aTitle];
+  if (screenNote) {
+    NSTextField *sn = Line(screenNote, 11, NSFontWeightRegular, 0.6);
+    [av addObject:sn];
+  }
+  if (!agentLines.count)
+    [av addObject:Label(@"No Claude Code, Codex or Gemini sessions in the last day. Start one in its terminal or app and it shows up here.", 12, NSFontWeightRegular, 0.8)];
+  NSArray *order = @[ @"codex", @"claude", @"claude-app", @"gemini" ];
+  [agentLines sortUsingComparator:^NSComparisonResult(NSArray *x, NSArray *y) {
+    return [@([order indexOfObject:x[0]]) compare:@([order indexOfObject:y[0]])];
+  }];
+  NSFont *mono = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+  for (NSArray *l in agentLines) {
+    NSTextField *name = Line(AgentLabel(l[0]), 12, NSFontWeightSemibold, 1);
+    name.textColor = AgentColor(l[0]);
+    [name.widthAnchor constraintEqualToConstant:72].active = YES;
+    NSTextField *state = Line(l[1], 12, NSFontWeightMedium, 0.95);
+    if ([l[5] boolValue]) state.textColor = Hex(0xFF8A80, 1);
+    NSTextField *tok = Line(l[2], 11, NSFontWeightRegular, 0.75);
+    tok.font = mono;
+    tok.toolTip = l[3];  // exact counts, cached tokens and commands
+    NSTextField *files = Line(l[4], 11, NSFontWeightRegular, 0.6);
+    NSArray *lines = @[ state, tok, files ];
+    NSStackView *col = [NSStackView stackViewWithViews:lines];
+    col.orientation = NSUserInterfaceLayoutOrientationVertical;
+    col.alignment = NSLayoutAttributeLeading;
+    col.spacing = 2;
+    for (NSView *v in lines) [v.widthAnchor constraintEqualToAnchor:col.widthAnchor].active = YES;
+    NSStackView *row = [NSStackView stackViewWithViews:@[ name, col ]];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment = NSLayoutAttributeFirstBaseline;
+    row.spacing = kGap;
+    row.distribution = NSStackViewDistributionFill;
+    [col setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [av addObject:row];
+  }
+  NSView *aCard = Card(av, kGap + 4);
+  for (NSView *v in av)
+    if ([v isKindOfClass:NSStackView.class] || v.class == NSTextField.class) [v.widthAnchor constraintEqualToAnchor:aCard.widthAnchor constant:-2 * kInset].active = YES;
+  [self.results addArrangedSubview:aCard];
+  [aCard.widthAnchor constraintEqualToAnchor:self.results.widthAnchor].active = YES;
+}
+
+// Suggestion cards, above the goals. Rebuilt only when a suggestion comes, goes or changes,
+// so an edit in progress is never wiped; the person's edits are kept by id.
+- (void)renderSuggestions:(NSArray *)list {
+  if (!self.suggestBox) {
+    self.suggestBox = [[NSStackView alloc] init];
+    self.suggestBox.orientation = NSUserInterfaceLayoutOrientationVertical;
+    self.suggestBox.alignment = NSLayoutAttributeLeading;
+    self.suggestBox.spacing = kGap;
+    self.suggestBox.detachesHiddenViews = YES;
+  }
+  if (self.suggestBox.superview != self.results) {
+    [self.results insertArrangedSubview:self.suggestBox atIndex:0];
+    [self.suggestBox.widthAnchor constraintEqualToAnchor:self.results.widthAnchor].active = YES;
+  }
+  NSString *sig = [NSString stringWithFormat:@"%@%@", list, self.suggestNotes];
+  if ([sig isEqual:self.suggestSig]) return;
+  self.suggestSig = sig;
+  for (NSView *v in [self.suggestBox.arrangedSubviews copy]) [v removeFromSuperview];
+  self.suggestBox.hidden = list.count == 0;
+  for (NSDictionary *sg in list) {
+    NSNumber *sid = sg[@"id"];
+    NSString *agent = sg[@"agent"], *state = sg[@"state"];
+    NSMutableArray *v = [NSMutableArray array];
+    NSTextField *title = Line([NSString stringWithFormat:@"%@ %@", AgentLabel(agent), sg[@"reason"]], 13, NSFontWeightSemibold, 1);
+    title.textColor = AgentColor(agent);
+    [v addObject:title];
+    if ([state isEqual:@"thinking"]) {
+      [v addObject:Label(@"Looking into it…", 12, NSFontWeightRegular, 0.7)];
+    } else {
+      NSTextField *diag = Label(sg[@"diagnosis"], 12, NSFontWeightRegular, [state isEqual:@"failed"] ? 0.7 : 0.9);
+      [v addObject:diag];
+    }
+    if ([state isEqual:@"ready"]) {
+      NSTextField *msg = [NSTextField textFieldWithString:self.edits[sid] ?: sg[@"message"]];
+      msg.font = [NSFont systemFontOfSize:12];
+      msg.usesSingleLineMode = NO;
+      msg.cell.wraps = YES;
+      msg.cell.scrollable = NO;
+      msg.lineBreakMode = NSLineBreakByWordWrapping;
+      msg.bezelStyle = NSTextFieldRoundedBezel;
+      msg.tag = sid.integerValue;
+      msg.delegate = self;
+      msg.accessibilityLabel = @"Message to send";
+      [msg.heightAnchor constraintEqualToConstant:48].active = YES;
+      [v addObject:msg];
+      PillButton *send = SmallPill(@"Send", @"paperplane.fill", self, @selector(sendSuggestion:));
+      send.fill = NSColor.controlAccentColor;
+      send.stroke = nil;
+      send.contentTintColor = NSColor.whiteColor;
+      send.tag = sid.integerValue;
+      send.identifier = agent;
+      send.toolTip = [NSString stringWithFormat:@"Type this into %@'s window through Freefall, then press Return", AgentLabel(agent)];
+      PillButton *copy = SmallPill(@"Copy", @"doc.on.doc", self, @selector(copySuggestion:));
+      copy.tag = sid.integerValue;
+      copy.identifier = sg[@"message"];
+      PillButton *dis = SmallPill(@"Dismiss", nil, self, @selector(dismissSuggestion:));
+      dis.tag = sid.integerValue;
+      NSString *note = self.suggestNotes[sid];
+      NSStackView *row = Row(@[ send, copy, dis, FlexSpace() ]);
+      [v addObject:row];
+      NSTextField *hint = Label(note ?: @"Nothing is typed until you click Send.", 11, NSFontWeightRegular, note ? 1 : 0.55);
+      if (note) {
+        hint.textColor = Hex(0xFFD180, 1);
+        [v addObject:hint];
+      } else {
+        hint.selectable = NO;
+        [row insertArrangedSubview:Line(@"Nothing is typed until you click Send.", 11, NSFontWeightRegular, 0.55) atIndex:3];
+      }
+    } else {
+      PillButton *dis = SmallPill(@"Dismiss", nil, self, @selector(dismissSuggestion:));
+      dis.tag = sid.integerValue;
+      [v addObject:dis];
+    }
+    NSView *card = Card(v, kGap);
+    card.layer.borderColor = [AgentColor(agent) colorWithAlphaComponent:0.55].CGColor;
+    for (NSView *x in v)
+      if ([x isKindOfClass:NSStackView.class] || x.class == NSTextField.class) [x.widthAnchor constraintEqualToAnchor:card.widthAnchor constant:-2 * kInset].active = YES;
+    [self.suggestBox addArrangedSubview:card];
+    [card.widthAnchor constraintEqualToAnchor:self.suggestBox.widthAnchor].active = YES;
+  }
+}
+
+- (void)controlTextDidChange:(NSNotification *)n {
+  NSTextField *f = n.object;
+  if (f.tag > 0) self.edits[@(f.tag)] = f.stringValue;
+}
+
+- (void)copyText:(NSString *)t {
+  [NSPasteboard.generalPasteboard clearContents];
+  [NSPasteboard.generalPasteboard setString:t forType:NSPasteboardTypeString];
+}
+
+// Send: the only path that types anywhere, and only from this click.
+- (void)sendText:(NSString *)text agents:(NSArray *)agents suggestion:(NSNumber *)sid {
+  NSMutableDictionary *req = [@{@"text" : text, @"agents" : agents} mutableCopy];
+  if (sid) req[@"suggestion"] = sid;
+  NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
+  [self setStatusText:@"Sending through Freefall…"];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSDictionary *r = Core(fx_watch_send(json.UTF8String));
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if ([r[@"ok"] boolValue]) {
+        [self setStatusText:[NSString stringWithFormat:@"Typed it into %@ (%@).", AgentLabel(r[@"agent"]), r[@"app"]]];
+        if (sid) [self.edits removeObjectForKey:sid];
+      } else {
+        if ([r[@"copy"] boolValue]) [self copyText:text];
+        [self setStatusText:r[@"error"]];
+        if (sid && [r[@"consent"] boolValue]) self.suggestNotes[sid] = @"Allow Halo to type in Freefall: open Freefall and turn on Drive. I copied the message for now.";
+      }
+      self.watchSig = nil;
+      self.suggestSig = nil;
+      [self pollWatch];
+    });
+  });
+}
+
+- (void)sendSuggestion:(NSButton *)b {
+  NSNumber *sid = @(b.tag);
+  NSString *text = self.edits[sid];
+  if (!text) {
+    for (NSDictionary *sg in self.watchSnap[@"suggestions"]) if ([sg[@"id"] isEqual:sid]) text = sg[@"message"];
+  }
+  if (text.length) [self sendText:text agents:@[ b.identifier ] suggestion:sid];
+}
+
+- (void)copySuggestion:(NSButton *)b {
+  [self copyText:self.edits[@(b.tag)] ?: b.identifier];
+  [self setStatusText:@"Copied. Paste it into the agent's prompt."];
+}
+
+- (void)dismissSuggestion:(NSButton *)b {
+  fx_watch_dismiss((unsigned int)b.tag);
+  [self.edits removeObjectForKey:@(b.tag)];
+  self.watchSig = nil;
+  [self pollWatch];
+}
+
+- (void)sendGoal:(NSButton *)b {
+  NSArray *g = self.goalAgents[@(b.tag)];
+  if (g) [self sendText:g[0] agents:g[1] suggestion:nil];
+}
+
+- (void)addGoal:(NSString *)text {
+  NSArray *on = [self watchedAgents];
+  NSDictionary *req = @{@"text" : text, @"agents" : on.count == 3 ? @[] : on};
+  NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:req options:0 error:nil] encoding:NSUTF8StringEncoding];
+  NSDictionary *r = Core(fx_watch_goal(json.UTF8String));
+  if ([r[@"ok"] boolValue]) {
+    [self.composer clear];
+    [self setStatusText:[r[@"checkable"] boolValue] ? @"Goal set. I'll flag any step that breaks it."
+                                                    : @"Goal set. I can't check this one from the logs, so it's marked on the timeline. Use Copy message to send it to an agent."];
+  } else {
+    [self setStatusText:r[@"error"]];
+  }
+  self.watchSig = nil;
+  [self pollWatch];
+}
+
+- (void)copyGoal:(NSButton *)b {
+  [self copyText:b.identifier];
+  [self setStatusText:@"Copied. Paste it into the agent's prompt."];
+}
+
+- (void)removeGoal:(NSButton *)b {
+  fx_watch_remove_goal((unsigned int)b.tag);
+  self.watchSig = nil;
+  [self pollWatch];
+}
+
+#pragma mark Snapshot
+
+// `Halo --snapshot DIR`: build the panel offscreen in each mode with made-up data and write
+// PNGs, to check the layout. Starts nothing: no agents, Freefall, microphone or speech, and
+// reads no agent logs (the Watch data is the core's fixture).
+- (void)snapshotTo:(NSString *)dir {
+  gApp = self;
+  self.snapshotting = YES;
+  self.spoken = [NSMutableSet set];
+  self.edits = [NSMutableDictionary dictionary];
+  self.suggestNotes = [NSMutableDictionary dictionary];
+  self.goalAgents = [NSMutableDictionary dictionary];
+  self.agentsOn = [NSMutableSet setWithObjects:@"claude", @"codex", @"gemini", nil];
+  NSDictionary *ready = @{@"claude" : @"ready", @"codex" : @"ready", @"gemini" : @"ready"};
+  NSDictionary *fixJob = @{
+    @"id" : @"j1", @"mode" : @"fix", @"text" : @"The cart total ignores the discount code",
+    @"runs" : @[
+      @{@"agent" : @"codex", @"label" : @"Codex", @"state" : @"ready", @"detail" : @"applies the discount before tax", @"branch" : @"halo/j1-codex",
+        @"stat" : @"2 files changed, 14 insertions(+), 3 deletions(-)", @"files" : @[ @"src/cart.ts", @"src/cart.test.ts" ],
+        @"reviews" : @[ @{@"by" : @"claude", @"round" : @1, @"verdict" : @"approve", @"notes" : @"Fix is minimal and the new test covers it."} ]},
+      @{@"agent" : @"claude", @"label" : @"Claude", @"state" : @"reviewing", @"detail" : @"", @"files" : @[]},
+      @{@"agent" : @"gemini", @"label" : @"Gemini", @"state" : @"failed", @"detail" : @"", @"error" : @"Tests still fail after 3 rounds.", @"files" : @[]},
+    ]};
+  NSDictionary *talkJob = @{
+    @"id" : @"j2", @"mode" : @"talk", @"text" : @"Where is the discount applied?",
+    @"runs" : @[ @{@"agent" : @"claude", @"label" : @"Claude", @"state" : @"answered",
+                   @"reply" : @"In src/cart.ts, in total(): it subtracts the discount after tax, which is why the number is off. price.ts only formats it."} ]};
+  NSMutableDictionary *snap = [@{@"repo" : @"/work/shop", @"branch" : @"main", @"sign_in" : ready, @"gemini_models" : @[], @"jobs" : @[]} mutableCopy];
+  self.snap = snap;
+  [self buildPanel];
+  self.speakToggle.on = NO;
+  self.traceShown = YES;  // no resize animation
+
+  NSArray *shots = @[
+    @[ @"1-fix-empty", @"fix", @720 ], @[ @"2-fix-results", @"fix", @720 ], @[ @"3-talk", @"talk", @720 ],
+    @[ @"4-watch", @"watch", @900 ], @[ @"5-watch-typed", @"watch", @900 ], @[ @"6-watch-scrolled", @"watch", @900 ],
+  ];
+  for (NSArray *shot in shots) {
+    NSString *name = shot[0];
+    snap[@"jobs"] = [name hasPrefix:@"2"] ? @[ fixJob ] : [name hasPrefix:@"3"] ? @[ talkJob ] : @[];
+    self.watchSig = nil;
+    self.suggestSig = nil;
+    if ([name hasSuffix:@"typed"]) self.suggestNotes[@1] = @"Allow Halo to type in Freefall: open Freefall and turn on Drive. I copied the message for now.";
+    [self switchMode:shot[1]];
+    [self.panel setFrame:NSMakeRect(0, 0, 576, [shot[2] doubleValue]) display:NO];
+    if ([shot[1] isEqual:@"watch"]) {
+      self.watchSnap = Core(fx_watch_fixture());
+      [self applyWatch:self.watchSnap];
+      self.traceView.selected = @"codex-4";
+      [self showSpan:[self.traceView selectedSpan]];
+    } else {
+      [self render];
+    }
+    self.composer.text = [name hasSuffix:@"typed"] ? @"Don't touch package.json, and use pnpm" : @"";
+    NSView *v = self.panel.contentView;
+    [v layoutSubtreeIfNeeded];
+    if (!self.traceCard.hidden) {
+      [self.traceView setFrameSize:NSMakeSize(self.traceScroll.contentSize.width, self.traceView.contentHeight)];
+      [v layoutSubtreeIfNeeded];
+    }
+    if ([name hasSuffix:@"scrolled"]) {
+      // The stats card and the lower lanes (Claude app, Gemini).
+      NSView *doc = self.scroll.documentView;
+      [doc scrollPoint:NSMakePoint(0, NSMaxY(doc.bounds))];
+      [self.traceView scrollPoint:NSMakePoint(0, NSMaxY(self.traceView.bounds))];
+    }
+    [v displayIfNeeded];
+    NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
+    [v cacheDisplayInRect:v.bounds toBitmapImageRep:rep];
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    NSString *path = [[dir stringByAppendingPathComponent:[@"halo-" stringByAppendingString:name]] stringByAppendingPathExtension:@"png"];
+    [png writeToFile:path atomically:YES];
+    printf("%s\n", path.UTF8String);
+  }
 }
 
 #pragma mark Render
@@ -1531,6 +2198,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
 }
 
 - (void)render {
+  if ([self.mode isEqual:@"watch"]) { [self updateRail]; [self renderWatch]; return; }
   NSDictionary *s = self.snap;
   NSString *repo = [s[@"repo"] isKindOfClass:NSString.class] ? s[@"repo"] : nil;
   NSString *branch = [s[@"branch"] isKindOfClass:NSString.class] ? s[@"branch"] : nil;
@@ -1540,7 +2208,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   for (NSView *v in [self.results.arrangedSubviews copy]) [v removeFromSuperview];
   NSArray *jobs = s[@"jobs"];
   if (!jobs.count) {
-    NSString *empty = repo ? @"See a bug? Press ⌥Space and say \"fix this\", then describe it. Each agent you ticked makes its own fix on its own branch, another agent reviews it, and you accept or discard it here.\n\nSwitch to Talk to just ask the agents a question. They answer out loud."
+    NSString *empty = repo ? @"See a bug? Press ⌥Space and say \"fix this\", then describe it. Each agent you ticked makes its own fix on its own branch, another agent reviews it, and you accept or discard it here.\n\nSwitch to Talk to just ask the agents a question. They answer out loud. Switch to Watch to follow the agents you run yourself."
                            : @"Pick the git repo the agents should work on to get started.";
     NSView *card = Card(@[ Label(empty, 12, NSFontWeightRegular, 0.85) ], 6);
     [self.results addArrangedSubview:card];
@@ -1556,11 +2224,11 @@ static NSStackView *Row(NSArray<NSView *> *views) {
     if ([job[@"image"] isKindOfClass:NSString.class])
       [views addObject:Label([NSString stringWithFormat:@"with your screen (via %@)", job[@"screen_source"]], 10, NSFontWeightRegular, 0.5)];
     for (NSDictionary *run in job[@"runs"]) [views addObject:[self runView:run job:job]];
-    NSView *card = Card(views, 8);
+    NSView *card = Card(views, kGap);
     [self.results addArrangedSubview:card];
     [card.widthAnchor constraintEqualToAnchor:self.results.widthAnchor].active = YES;
   }
-  if (anyTalk) [self.results addArrangedSubview:[self button:@"Clear conversation" action:@selector(clearTalk)]];
+  if (anyTalk) [self.results addArrangedSubview:SmallPill(@"Clear conversation", nil, self, @selector(clearTalk))];
 }
 
 - (NSView *)runView:(NSDictionary *)run job:(NSDictionary *)job {
@@ -1592,22 +2260,24 @@ static NSStackView *Row(NSArray<NSView *> *views) {
 
   NSString *key = [NSString stringWithFormat:@"%@|%@", job[@"id"], agent];
   if ([state isEqual:@"ready"]) {
-    NSButton *acc = [self button:@"Accept (merge)" action:@selector(acceptFix:)];
+    PillButton *acc = SmallPill(@"Accept (merge)", @"checkmark", self, @selector(acceptFix:));
+    acc.fill = NSColor.controlAccentColor;
+    acc.stroke = nil;
+    acc.contentTintColor = NSColor.whiteColor;
     acc.identifier = key;
-    acc.keyEquivalent = @"";
-    NSButton *dis = [self button:@"Discard" action:@selector(discardFix:)];
+    PillButton *dis = SmallPill(@"Discard", nil, self, @selector(discardFix:));
     dis.identifier = key;
     NSTextField *br = Label(run[@"branch"], 10, NSFontWeightRegular, 0.5);
     [v addObject:Row(@[ acc, dis, br ])];
   } else if ([state isEqual:@"nochange"] || [state isEqual:@"failed"]) {
     if ([run[@"branch"] isKindOfClass:NSString.class]) {
-      NSButton *dis = [self button:@"Clean up" action:@selector(discardFix:)];
+      PillButton *dis = SmallPill(@"Clean up", nil, self, @selector(discardFix:));
       dis.identifier = key;
       [v addObject:dis];
     }
   }
   if ([state isEqual:@"answered"] && reply.length) {
-    NSButton *say = [self button:@"Say it again" action:@selector(speakRun:)];
+    PillButton *say = SmallPill(@"Say it again", @"speaker.wave.2", self, @selector(speakRun:));
     say.toolTip = reply;
     [v addObject:say];
     if (![self.spoken containsObject:key]) {
@@ -1622,7 +2292,7 @@ static NSStackView *Row(NSArray<NSView *> *views) {
   NSStackView *s = [NSStackView stackViewWithViews:v];
   s.orientation = NSUserInterfaceLayoutOrientationVertical;
   s.alignment = NSLayoutAttributeLeading;
-  s.spacing = 5;
+  s.spacing = 4;
   for (NSView *l in v)
     if ([l isKindOfClass:NSTextField.class]) [l.widthAnchor constraintEqualToAnchor:s.widthAnchor].active = YES;
   return s;
@@ -1635,6 +2305,11 @@ int main(int argc, const char *argv[]) {
     NSApplication *app = NSApplication.sharedApplication;
     app.activationPolicy = NSApplicationActivationPolicyAccessory;
     App *delegate = [[App alloc] init];
+    if (argc == 3 && strcmp(argv[1], "--snapshot") == 0) {
+      app.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+      [delegate snapshotTo:[NSString stringWithUTF8String:argv[2]]];
+      return 0;
+    }
     app.delegate = delegate;
     [app run];
   }
