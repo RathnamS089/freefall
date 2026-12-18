@@ -24,6 +24,13 @@ pub struct Config {
     pub repo: Option<String>,
     pub gemini_model: String,
     pub gemini_models: Vec<String>,
+    /// Watch: seconds between screen checks through Freefall (0 turns them off).
+    #[serde(default = "default_screen_secs")]
+    pub watch_screen_secs: u64,
+}
+
+fn default_screen_secs() -> u64 {
+    5
 }
 
 #[derive(Serialize, Clone, Default)]
@@ -147,7 +154,7 @@ fn load_config() -> Config {
     let mut c: Config = std::fs::read_to_string(config_file())
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+        .unwrap_or_else(|| Config { watch_screen_secs: default_screen_secs(), ..Default::default() });
     if c.gemini_models.is_empty() {
         c.gemini_models = agents::DEFAULT_GEMINI_MODELS.iter().map(|s| s.to_string()).collect();
     }
@@ -337,7 +344,7 @@ fn fix_prompt(agent: &str, text: &str, image: Option<&Path>, feedback: Option<&R
             r.notes
         ));
     }
-    p.push("Make the smallest change that fixes it. Do not commit; Fix This commits for you. Finish with what you changed in at most 3 plain sentences.".into());
+    p.push("Make the smallest change that fixes it. Do not commit; Halo commits for you. Finish with what you changed in at most 3 plain sentences.".into());
     p.join("\n\n")
 }
 
@@ -356,7 +363,7 @@ fn fix_run(id: &str, agent: &str, repo: &Path, base: &str, text: &str, image: Op
         r.worktree = Some(wt.clone());
         r.base_commit = base_commit.clone();
     });
-    let title = format!("Fix This: {}", text.lines().next().unwrap_or("").chars().take(60).collect::<String>());
+    let title = format!("Halo: {}", text.lines().next().unwrap_or("").chars().take(60).collect::<String>());
     let mut feedback: Option<Review> = None;
     for round in 1..=max_rounds {
         with_run(id, agent, |r| {
@@ -527,7 +534,7 @@ pub fn accept(job: &str, agent: &str) -> Value {
         return json!({ "ok": false, "error": "That fix has no branch." });
     };
     let repo = PathBuf::from(&j.repo);
-    let msg = format!("Fix This: {} ({})", j.text.lines().next().unwrap_or("").chars().take(60).collect::<String>(), label(agent));
+    let msg = format!("Halo: {} ({})", j.text.lines().next().unwrap_or("").chars().take(60).collect::<String>(), label(agent));
     let parent = trace::agent_span(job, agent);
     let ms = trace::open(job, parent.as_deref(), &format!("merge → {}", j.base), "io", Some(branch.clone()));
     let merged = git::merge(&repo, &branch, &j.base, &msg);
@@ -582,6 +589,14 @@ pub fn snapshot() -> Value {
         "freefall": freefall::freefall_bin().is_some(),
         "jobs": e.jobs,
     })
+}
+
+pub fn watch_screen_secs() -> u64 {
+    engine().lock().unwrap().config.watch_screen_secs
+}
+
+pub fn configured_repo() -> Option<String> {
+    engine().lock().unwrap().config.repo.clone()
 }
 
 pub fn set_gemini_model(m: &str) {

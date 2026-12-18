@@ -1,4 +1,4 @@
-//! Fix This core, called from the Objective-C shell through a small C interface.
+//! Halo core, called from the Objective-C shell through a small C interface.
 //! Every function takes and returns UTF-8 C strings; JSON in, JSON out.
 //! Strings returned to C must be freed with `fx_free`.
 
@@ -6,8 +6,10 @@ pub mod agents;
 pub mod engine;
 pub mod freefall;
 pub mod git;
+pub mod help;
 pub mod trace;
 pub mod util;
+pub mod watch;
 
 use serde_json::{json, Value};
 use std::ffi::{c_char, CStr, CString};
@@ -88,6 +90,58 @@ pub extern "C" fn fx_clear_talk() {
 #[no_mangle]
 pub extern "C" fn fx_trace() -> *mut c_char {
     ret(engine::trace_json())
+}
+
+/// Watch mode: the person's own agents, read from their session logs. `repo` (may be empty)
+/// keeps only sessions working in that folder. `{ trace, agents, goals, now }`.
+#[no_mangle]
+pub extern "C" fn fx_watch(repo: *const c_char) -> *mut c_char {
+    let r = arg(repo);
+    ret(watch::snapshot(if r.is_empty() { None } else { Some(r.as_str()) }, util::now_ms()))
+}
+
+/// `{ "text": "...", "agents": ["codex"] }` (no agents: all of them).
+#[no_mangle]
+pub extern "C" fn fx_watch_goal(request: *const c_char) -> *mut c_char {
+    let v: Value = serde_json::from_str(&arg(request)).unwrap_or(Value::Null);
+    let agents = v["agents"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    ret(watch::add_goal(v["text"].as_str().unwrap_or(""), agents))
+}
+
+#[no_mangle]
+pub extern "C" fn fx_watch_remove_goal(id: u32) {
+    watch::remove_goal(id);
+}
+
+/// One screen check (Watch, every second; the core keeps to its own interval).
+/// `{ "bundle": "...", "name": "...", "title": "..." }`: the app in front.
+#[no_mangle]
+pub extern "C" fn fx_watch_screen(front: *const c_char) -> *mut c_char {
+    let v: Value = serde_json::from_str(&arg(front)).unwrap_or(Value::Null);
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let f = help::FrontApp { bundle: s("bundle"), name: s("name"), title: s("title") };
+    ret(help::tick(f, watch::recent(util::now_ms())))
+}
+
+/// Send, from a click only: `{ "text": "...", "agents": ["codex"], "suggestion": 3 }`.
+/// Types the text into that agent's window through Freefall (Drive), then Return.
+#[no_mangle]
+pub extern "C" fn fx_watch_send(request: *const c_char) -> *mut c_char {
+    let v: Value = serde_json::from_str(&arg(request)).unwrap_or(Value::Null);
+    let agents = v["agents"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+    let sug = v["suggestion"].as_u64().map(|x| x as u32);
+    ret(help::send(agents, v["text"].as_str().unwrap_or(""), sug))
+}
+
+#[no_mangle]
+pub extern "C" fn fx_watch_dismiss(id: u32) {
+    help::dismiss(id);
+}
+
+/// Made-up sessions for the offscreen layout snapshot (`make snapshot`); reads no logs.
+#[no_mangle]
+pub extern "C" fn fx_watch_fixture() -> *mut c_char {
+    ret(watch::fixture(util::now_ms()))
 }
 
 #[no_mangle]
