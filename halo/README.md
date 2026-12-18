@@ -4,9 +4,22 @@ Halo connects the closed coding agents you already use, Claude, Codex and Gemini
 
 This folder lives in a fork of [Freefall](https://github.com/walidboulanouar/freefall). Its own history is in [its own repo](https://github.com/RathnamS089/harness).
 
+## Three agents, one task, in your IDE
+
+This is what Halo is for. Halo watches only your IDE (Antigravity, VS Code, Cursor, Zed, Xcode and others), through Freefall, and its panel only ships your prompt.
+
+1. **You give one task** in Halo's panel, for example "fix the security issues in this repo".
+2. **Codex, Claude and Gemini each do it on their own**, each in its own git worktree, so they never step on each other.
+3. **Each agent writes its own points into the IDE.** As an agent finishes, its write-up (what it changed, what it says, how another agent reviewed it) goes to `.halo/<agent>.md` in your repo. Git never sees that folder, and the agent's pointer moves onto the file.
+4. **Where two agents agree, the change lands.** Halo compares the agents' diffs hunk by hunk. A change that two or more agents made the same way (same file, same place, mostly the same new lines) is applied to your working tree, but only if it applies cleanly. Your editor jumps to it, and the pointer turns into an "agreed" pointer in both agents' colors. Nothing is committed: you review the change in your diff and keep it or revert it.
+
+### Agent cursors
+
+Every agent has its own pointer, drawn over your editor where it is working, with a tag like "Claude · editing auth.py:42": Codex is white, Claude orange, Gemini Google's four colors. When Codex runs a model from another family, its white mixes with that model's color. When two agents touch the same file, each pointer gets an outline in the other agent's color, and click rays show while a step is running. When an agent's edit lands and your editor is in front, the editor opens that file at the changed line through its own open-file link, never with keystrokes. It waits until you have left the mouse and keyboard alone for 3 seconds. Both features are on by default, with switches in the Agents menu. To put the pointer exactly on the line, give Halo Accessibility permission.
+
 ## Modes
 
-- **Fix**: one prompt goes to Claude, Codex and Gemini at once, each in its own git worktree on your repo, with reviews between them.
+- **Fix**: one prompt goes to Claude, Codex and Gemini at once, each in its own git worktree on your repo, with reviews between them. When they finish, what two agents agree on is applied to your files (see above).
 - **Talk**: ask the agents a question and get spoken or written answers.
 - **Watch**: follow the agents you are already running elsewhere (Claude Code, Codex and Gemini/Antigravity in a terminal, the Claude desktop app).
   - Reads their local session logs, read-only, and the screen through Freefall, only while one of those apps is in front.

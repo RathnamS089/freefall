@@ -97,6 +97,18 @@ struct Screen {
     /// Per lane: the app to bring forward to type into it, and when it was last in front.
     apps: HashMap<String, (String, u128)>,
     note: Option<String>,
+    /// After a failure (Freefall missing, no frame), wait before trying again.
+    retry_at: u128,
+}
+
+/// After a failed screen check, wait this long before the next one.
+const RETRY_MS: u128 = 60_000;
+
+/// Screen Recording isn't allowed: say so, and don't start Freefall (it would only fail, and
+/// could make macOS ask again and again).
+pub fn no_permission() -> Value {
+    screen().lock().unwrap().note = Some("Allow Screen Recording for Halo (System Settings > Privacy & Security) to let Watch see agents' windows.".into());
+    json!({ "ok": true, "checking": false })
 }
 
 fn screen() -> &'static Mutex<Screen> {
@@ -148,7 +160,27 @@ pub fn record(seen: &mut Vec<Sighting>, at: u128, what: &'static str) -> bool {
 
 /// One screen check, called by the panel every second in Watch with the app in front. Runs at
 /// most every `interval` seconds, off the caller's thread.
-pub fn tick(front: FrontApp, recent: Vec<String>) -> Value {
+/// The gate is closed: no agent task is running. Stop Freefall and forget the last frame, so
+/// nothing is seen until the next task starts.
+pub fn pause() -> Value {
+    let mut s = screen().lock().unwrap();
+    s.mcp = None; // Drop stops the Freefall process
+    s.frame = None;
+    s.note = None;
+    json!({ "ok": true, "checking": false, "paused": true })
+}
+
+/// May the screen look at `lane` now? Only while that agent's task is running (the Claude
+/// app's lane follows Claude Code, whose sessions the app's Code tab writes).
+pub fn allowed(lane: &str, working: &[String]) -> bool {
+    let key = if lane == "claude-app" { "claude" } else { lane };
+    working.iter().any(|w| w == key)
+}
+
+pub fn tick(front: FrontApp, recent: Vec<String>, working: Vec<String>) -> Value {
+    if working.is_empty() {
+        return pause();
+    }
     let secs = crate::engine::watch_screen_secs();
     let now = now_ms();
     {
@@ -157,10 +189,10 @@ pub fn tick(front: FrontApp, recent: Vec<String>) -> Value {
             s.note = Some("Screen checks are off (watch_screen_secs is 0 in ~/.halo/config.json).".into());
             return json!({ "ok": true, "checking": false });
         }
-        if s.busy || now.saturating_sub(s.last_tick) < secs as u128 * 1000 {
+        if s.busy || now.saturating_sub(s.last_tick) < secs as u128 * 1000 || now < s.retry_at {
             return json!({ "ok": true, "checking": s.busy });
         }
-        let Some(lane) = lane_for(&front, &recent) else { return json!({ "ok": true, "checking": false }) };
+        let Some(lane) = lane_for(&front, &recent).filter(|l| allowed(l, &working)) else { return json!({ "ok": true, "checking": false }) };
         s.busy = true;
         s.last_tick = now;
         s.apps.insert(lane.clone(), (front.name.clone(), now));
@@ -179,6 +211,7 @@ pub fn tick(front: FrontApp, recent: Vec<String>) -> Value {
                 Err(e) => {
                     s.note = Some(e);
                     s.mcp = None;
+                    s.retry_at = now_ms() + RETRY_MS;
                 }
             }
         });
@@ -376,6 +409,15 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
+/// Haiku, for other parts of Halo (the conversation's follow-ups).
+pub fn judge(prompt: &str) -> Result<String, String> {
+    claude_judge(prompt)
+}
+
+pub fn short_text(s: &str, n: usize) -> String {
+    short(s, n)
+}
+
 /// The real judge: Claude Code headless, Haiku, low effort, no tools, in Halo's own folder.
 fn claude_judge(prompt: &str) -> Result<String, String> {
     let mut c = Command::new("claude");
@@ -427,6 +469,9 @@ pub fn consider(snap: &Value) {
         if h.seen.contains(&t.key) {
             continue;
         }
+        if t.kind == "stuck" && crate::auto::enabled() {
+            continue; // Auto-talk asks another agent instead
+        }
         if h.list.iter().any(|s| s.agent == t.agent && matches!(s.state.as_str(), "thinking" | "ready")) {
             continue; // one at a time per agent; this one comes back if it persists
         }
@@ -444,6 +489,14 @@ pub fn consider(snap: &Value) {
 }
 
 /// Fill suggestion `id` with the judge's answer.
+/// A ready card from elsewhere (Auto-talk's advice for a stuck agent): sent only on a click.
+pub fn add_ready(agent: &str, reason: &str, diagnosis: &str, message: &str) {
+    let mut h = help().lock().unwrap();
+    let id = h.list.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+    h.list.retain(|s| !(s.agent == agent && matches!(s.state.as_str(), "thinking" | "ready")));
+    h.list.push(Suggestion { id, agent: agent.into(), kind: "stuck".into(), reason: reason.into(), diagnosis: diagnosis.into(), message: message.into(), state: "ready".into(), created: now_ms(), ..Default::default() });
+}
+
 pub fn finish(id: u32, r: Result<(String, String), String>) {
     let mut h = help().lock().unwrap();
     if let Some(s) = h.list.iter_mut().find(|s| s.id == id) {

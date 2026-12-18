@@ -3,10 +3,16 @@
 //! Strings returned to C must be freed with `fx_free`.
 
 pub mod agents;
+pub mod auto;
+pub mod consensus;
+pub mod converse;
+pub mod cursors;
 pub mod engine;
 pub mod freefall;
 pub mod git;
 pub mod help;
+#[cfg(test)]
+mod realtest;
 pub mod trace;
 pub mod util;
 pub mod watch;
@@ -120,7 +126,11 @@ pub extern "C" fn fx_watch_screen(front: *const c_char) -> *mut c_char {
     let v: Value = serde_json::from_str(&arg(front)).unwrap_or(Value::Null);
     let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
     let f = help::FrontApp { bundle: s("bundle"), name: s("name"), title: s("title") };
-    ret(help::tick(f, watch::recent(util::now_ms())))
+    if v["screen_ok"].as_bool() == Some(false) {
+        return ret(help::no_permission());
+    }
+    let now = util::now_ms();
+    ret(help::tick(f, watch::recent(now), watch::working(now)))
 }
 
 /// Send, from a click only: `{ "text": "...", "agents": ["codex"], "suggestion": 3 }`.
@@ -133,6 +143,36 @@ pub extern "C" fn fx_watch_send(request: *const c_char) -> *mut c_char {
     ret(help::send(agents, v["text"].as_str().unwrap_or(""), sug))
 }
 
+/// Start a conversation: `{ "text": "@codex add a --json flag", "repo": "/path" }`.
+#[no_mangle]
+pub extern "C" fn fx_converse_start(request: *const c_char) -> *mut c_char {
+    let v: Value = serde_json::from_str(&arg(request)).unwrap_or(Value::Null);
+    let repo = v["repo"].as_str().filter(|r| !r.is_empty());
+    ret(converse::start(v["text"].as_str().unwrap_or(""), repo))
+}
+
+/// Auto-talk on or off.
+#[no_mangle]
+pub extern "C" fn fx_auto_set(on: bool) {
+    auto::set(on);
+}
+
+/// Start an automatic exchange that waited for a click.
+#[no_mangle]
+pub extern "C" fn fx_converse_run(id: u32) -> *mut c_char {
+    ret(auto::start_ready(id))
+}
+
+#[no_mangle]
+pub extern "C" fn fx_converse_stop(id: u32) {
+    converse::stop(id);
+}
+
+#[no_mangle]
+pub extern "C" fn fx_converse_close(id: u32) {
+    converse::close(id);
+}
+
 #[no_mangle]
 pub extern "C" fn fx_watch_dismiss(id: u32) {
     help::dismiss(id);
@@ -142,6 +182,17 @@ pub extern "C" fn fx_watch_dismiss(id: u32) {
 #[no_mangle]
 pub extern "C" fn fx_watch_fixture() -> *mut c_char {
     ret(watch::fixture(util::now_ms()))
+}
+
+/// Agent cursors: which file each working agent is on, for the colored pointers the panel
+/// draws over code editors. Reads logs only. `fixture` != 0 returns made-up pointers.
+#[no_mangle]
+pub extern "C" fn fx_cursors(fixture: i32) -> *mut c_char {
+    if fixture != 0 {
+        return ret(cursors::fixture());
+    }
+    let now = util::now_ms();
+    ret(cursors::presences(&watch::sessions(None), now))
 }
 
 #[no_mangle]
