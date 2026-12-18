@@ -20,10 +20,6 @@
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
 </p>
 
-> ### This fork: Halo, three agents working one task in your IDE
->
-> Give one task, for example "fix the security issues", in [Halo](halo/)'s panel. Codex, Claude and Gemini each do it on their own. Each agent writes its own points into your IDE, with its own colored pointer: white for Codex, orange for Claude, Google's colors for Gemini. Where two agents agree on a change, it lands in your files, and the pointer turns into a two-color "agreed" pointer on that line. Halo sees your screen through Freefall and watches only your IDE. See [halo/README.md](halo/README.md).
-
 Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Linux in preview) that works with any model: OpenAI, Anthropic, Google Gemini, OpenRouter or a model running on your own machine. It streams your screen and your voice, starts acting while you are still talking, and hands quick judgments to a fast decision model so the big model only plans.
 
 ## Install
