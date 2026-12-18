@@ -2,7 +2,7 @@
 
 Halo connects the closed coding agents you already use, Claude, Codex and Gemini, each great in its own way, so they can work side by side and you can see and steer all of them from one macOS menu bar panel. It is a native app: a Rust core (`src/`) linked into an Objective-C AppKit panel (`shell/main.m`), with no web view. It uses Freefall's MCP server (`freefall mcp`) to see the screen and, only when you click Send, to type into another app.
 
-This folder lives in a fork of [Freefall](https://github.com/walidboulanouar/freefall). Its own history is in [RathnamS089/halo](https://github.com/RathnamS089/harness).
+This folder lives in a fork of [Freefall](https://github.com/walidboulanouar/freefall). Its own history is in [its own repo](https://github.com/RathnamS089/harness).
 
 ## Modes
 
